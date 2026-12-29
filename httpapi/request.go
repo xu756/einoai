@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -36,11 +37,12 @@ type input struct {
 	options  []adk.AgentRunOption
 }
 
-func decode(protocol string, body io.Reader) (input, error) {
+func decode(protocol string, body io.Reader, defaultModel string) (input, error) {
 	in := input{format: format{protocol: protocol}}
 	var err error
 	var temperature, topP *float64
 	var maxTokens *int
+	var opts []model.Option
 	switch protocol {
 	case ui:
 		req, e := aisdk.DecodeCompletionsRequest(body)
@@ -53,6 +55,13 @@ func decode(protocol string, body io.Reader) (input, error) {
 		req, e := openai.DecodeChatCompletionsRequest(body)
 		if e != nil {
 			return in, e
+		}
+		stops, errStops := chatSettings(req)
+		if errStops != nil {
+			return in, errStops
+		}
+		if len(stops) > 0 {
+			opts = append(opts, model.WithStop(stops))
 		}
 		in.model, in.stream = req.Model, req.Stream
 		in.includeUsage = req.StreamOptions != nil && req.StreamOptions.IncludeUsage
@@ -76,7 +85,9 @@ func decode(protocol string, body io.Reader) (input, error) {
 	if len(in.messages) == 0 {
 		return in, errors.New("messages are required")
 	}
-	var opts []model.Option
+	if in.model == "" {
+		in.model = defaultModel
+	}
 	if in.model != "" {
 		opts = append(opts, model.WithModel(in.model))
 	}
@@ -87,12 +98,50 @@ func decode(protocol string, body io.Reader) (input, error) {
 		opts = append(opts, model.WithTopP(float32(*topP)))
 	}
 	if maxTokens != nil {
+		if *maxTokens <= 0 {
+			return in, errors.New("token limit must be positive")
+		}
 		opts = append(opts, model.WithMaxTokens(*maxTokens))
 	}
 	if len(opts) > 0 {
 		in.options = []adk.AgentRunOption{adk.WithChatModelOptions(opts)}
 	}
 	return in, nil
+}
+
+// Reject unsupported options before creating a run. Standalone converters
+// may still be used with applications that implement these features.
+func chatSettings(req openai.ChatCompletionsRequest) ([]string, error) {
+	switch {
+	case req.N != nil && *req.N != 1:
+		return nil, errors.New("only n=1 is supported")
+	case len(req.Tools) > 0 || len(req.ToolChoice) > 0 || req.ParallelToolCalls != nil:
+		return nil, errors.New("configure tools on the agent")
+	case len(req.ResponseFormat) > 0 || len(req.LogitBias) > 0 || req.PresencePenalty != nil || req.FrequencyPenalty != nil:
+		return nil, errors.New("response_format, logit_bias and penalties are unsupported")
+	case req.MaxTokens != nil && req.MaxCompletionTokens != nil:
+		return nil, errors.New("provide either max_tokens or max_completion_tokens")
+	case req.Temperature != nil && (*req.Temperature < 0 || *req.Temperature > 2):
+		return nil, errors.New("temperature must be between 0 and 2")
+	case req.TopP != nil && (*req.TopP < 0 || *req.TopP > 1):
+		return nil, errors.New("top_p must be between 0 and 1")
+	}
+	if len(req.Stop) > 0 && string(req.Stop) != "null" {
+		var single string
+		var stops []string
+		if json.Unmarshal(req.Stop, &single) == nil {
+			stops = []string{single}
+		} else if json.Unmarshal(req.Stop, &stops) != nil || len(stops) == 0 || len(stops) > 4 {
+			return nil, errors.New("stop must contain one to four strings")
+		}
+		for _, stop := range stops {
+			if stop == "" {
+				return nil, errors.New("stop strings must not be empty")
+			}
+		}
+		return stops, nil
+	}
+	return nil, nil
 }
 
 func (f format) settings() map[string]any {
@@ -111,6 +160,9 @@ func savedFormat(settings map[string]any) (format, error) {
 	name, _ := settings["model"].(string)
 	usage, _ := settings["include_usage"].(bool)
 	f := format{protocol: protocol, model: name, includeUsage: usage}
+	if protocol != response {
+		return f, nil
+	}
 	switch v := settings["response_metadata"].(type) {
 	case map[string]string:
 		f.metadata = v
@@ -138,4 +190,15 @@ func cursor(r *http.Request) (int64, error) {
 		return 0, errors.New("expected a non-negative SSE frame number")
 	}
 	return n, nil
+}
+
+func flag(r *http.Request, name string) (bool, error) {
+	values, ok := r.URL.Query()[name]
+	if !ok {
+		return false, nil
+	}
+	if len(values) != 1 || (values[0] != "true" && values[0] != "false") {
+		return false, errors.New(name + " must be true or false")
+	}
+	return values[0] == "true", nil
 }

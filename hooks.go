@@ -29,7 +29,16 @@ func (s *service) invokeRunHooks(ctx context.Context, onCompleted OnRunCompleted
 	}
 	sessionID, runID := result.Run.SessionID, result.Run.RunID
 	if onTerminated != nil {
-		s.invokeCompletionHook(ctx, sessionID, runID, OnRunCompleted(onTerminated), result)
+		terminal := result
+		if result.Run.Status == RunStatusCompleted && onCompleted != nil {
+			// A business hook can redact or mutate its copy before saving.
+			terminal = &RunResult{
+				Run: cloneRunInfo(result.Run), Input: cloneMessages(result.Input),
+				Output: cloneMessages(result.Output), Messages: cloneMessages(result.Messages),
+				Usage: cloneTokenUsage(result.Usage), FinishReason: result.FinishReason,
+			}
+		}
+		s.invokeCompletionHook(ctx, sessionID, runID, OnRunCompleted(onTerminated), terminal)
 	}
 	if result.Run.Status == RunStatusCompleted {
 		s.invokeCompletionHook(ctx, sessionID, runID, onCompleted, result)

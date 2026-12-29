@@ -13,21 +13,27 @@ import (
 func Forward(ctx context.Context, stream einoai.EventStream, write func(*einoai.RunEvent) (bool, error), done func() error, writeError func(error) error) (*einoai.StreamResult, error) {
 	result := &einoai.StreamResult{}
 	var runErr error
+	fail := func(err error) (*einoai.StreamResult, error) {
+		if runErr != nil {
+			if e := done(); e != nil {
+				return result, e
+			}
+			return result, runErr
+		}
+		if e := writeError(err); e != nil {
+			return result, e
+		}
+		return result, err
+	}
 	for {
 		ev, err := stream.Next(ctx)
 		switch {
 		case err == io.EOF:
-			if err := done(); err != nil {
-				return result, err
-			}
-			return result, runErr
+			return fail(io.ErrUnexpectedEOF)
 		case errors.Is(err, context.Canceled):
 			return result, nil
 		case err != nil:
-			if e := writeError(err); e != nil {
-				return result, e
-			}
-			return result, err
+			return fail(err)
 		case ev == nil:
 			continue
 		}
@@ -36,8 +42,15 @@ func Forward(ctx context.Context, stream einoai.EventStream, write func(*einoai.
 			data, _ := einoai.DecodeEventData[einoai.ErrorData](ev)
 			runErr = errors.New(data.Message)
 		case einoai.EventFinish:
-			if data, ok := einoai.DecodeEventData[einoai.FinishData](ev); ok && !einoai.IsToolStep(data.FinishReason) {
+			data, ok := einoai.DecodeEventData[einoai.FinishData](ev)
+			if !ok {
+				return fail(errors.New("invalid finish event"))
+			}
+			if !einoai.IsToolStep(data.FinishReason) {
 				result.Output, result.Usage, result.FinishReason = data.Output, data.Usage, data.FinishReason
+				if runErr == nil && (data.FinishReason == "error" || data.FinishReason == "failed") {
+					return fail(errors.New("agent failed"))
+				}
 			}
 		}
 		terminal, err := write(ev)

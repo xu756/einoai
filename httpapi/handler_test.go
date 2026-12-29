@@ -290,3 +290,165 @@ func TestClosingHTTPStreamDoesNotStopRun(t *testing.T) {
 		t.Fatalf("resume: %v %s", err, data)
 	}
 }
+
+func TestInvalidRequestDoesNotStartRun(t *testing.T) {
+	a := &testAgent{}
+	h, _ := handlers(t, a)
+	for _, tc := range []struct{ path, body string }{
+		{"/v1/chat/completions", `{"messages":[{"role":"user","content":"hello"}]}{}`},
+		{"/usechat/completions", `{"messages":[{"role":"user","parts":[{"type":"text","text":"hello"}]}]}junk`},
+		{"/v1/chat/completions", `{"messages":[{"role":"unexpected","content":"hello"}]}`},
+		{"/v1/chat/completions", `{"messages":[{"role":"user","content":"hello"}],"n":2}`},
+		{"/v1/chat/completions", `{"messages":[{"role":"user","content":"hello"}],"max_tokens":-1}`},
+		{"/v1/chat/completions", `{"messages":[{"role":"user","content":"hello"}],"temperature":-1}`},
+		{"/v1/chat/completions", `{"messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function"}]}`},
+		{"/usechat/completions", `{"messages":[{"role":"bad","parts":[{"type":"text","text":"hello"}]}]}`},
+		{"/v1/responses?async=xyz", `{"input":"hello"}`},
+	} {
+		w := send(h, "POST", "/api"+tc.path, tc.body)
+		if w.Code != 400 {
+			t.Errorf("got %d for %s: %s", w.Code, tc.path, tc.body)
+		}
+	}
+	if a.calls.Load() != 0 {
+		t.Errorf("agent invoked %d times", a.calls.Load())
+	}
+}
+
+func TestJSONPauseAndReadResult(t *testing.T) {
+	for _, tc := range []struct{ path, body, id string }{
+		{"/api/v1/responses", `{"input":"hi"}`, "resp_"},
+		{"/api/v1/chat/completions", `{"messages":[{"role":"user","content":"hi"}]}`, "chatcmpl-"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			a := &testAgent{pause: true}
+			h, other := handlers(t, a)
+			w := send(h, "POST", tc.path, tc.body)
+			path := w.Header().Get("Location")
+			var reply struct{ Run einoai.RunInfo }
+			if w.Code != 202 || path == "" || json.Unmarshal(w.Body.Bytes(), &reply) != nil || reply.Run.Interrupt == nil {
+				t.Fatalf("pause %d %s", w.Code, w.Body)
+			}
+			if r := send(other, "GET", path+"?result=true", ""); r.Code != 202 {
+				t.Fatal(r.Body)
+			}
+			if r := send(other, "GET", path+"?result=true&stream=true", ""); r.Code != 400 {
+				t.Fatal(r.Code)
+			}
+			if r := send(other, "GET", path+"?stream=typo", ""); r.Code != 400 {
+				t.Fatal(r.Code)
+			}
+			targets := map[string]any{}
+			for id := range reply.Run.Interrupt.Targets {
+				targets[id] = true
+			}
+			answer, _ := json.Marshal(einoai.ResumeRequest{InterruptID: reply.Run.Interrupt.ID, Targets: targets})
+			if r := send(other, "POST", path, string(answer)); r.Code != 202 {
+				t.Fatal(r.Body)
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				result := send(other, "GET", path+"?result=true", "")
+				if result.Code == 202 && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+					continue
+				}
+				if result.Code != 200 || !strings.Contains(result.Body.String(), tc.id+reply.Run.RunID) || !strings.Contains(result.Body.String(), "saved true") {
+					t.Fatalf("result %d %s", result.Code, result.Body)
+				}
+				if replay := send(h, "GET", path+"?result=true", ""); replay.Body.String() != result.Body.String() || a.calls.Load() != 1 {
+					t.Fatalf("unstable replay: %s", replay.Body)
+				}
+				break
+			}
+		})
+	}
+}
+
+func TestSessionAuthorizationAndReplaySettings(t *testing.T) {
+	db := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	defer db.Close()
+	svc := einoai.NewService(db)
+	a := &testAgent{}
+	cfg := httpapi.Config{Agent: a, Model: "chosen", MaxBodyBytes: 100,
+		Authorize: func(r *http.Request, sid string) error {
+			if sid != "authorized" || r.Header.Get("X-Test-Identity") != "owner" {
+				return fmt.Errorf("private reason")
+			}
+			return nil
+		},
+		Configure: func(_ *http.Request, req *einoai.CreateRunRequest) error {
+			req.Metadata = map[string]any{"business": "private metadata"}
+			return nil
+		},
+	}
+	h := httpapi.New(svc, cfg)
+	headers := []string{"X-Test-Identity", "owner", "X-Session-ID", "authorized"}
+	const body = `{"input":"hello","metadata":{"public":"visible"}}`
+	if w := send(h, "POST", "/v1/responses", body+strings.Repeat(" ", 100), headers...); w.Code != 413 {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := send(h, "POST", "/v1/responses", body, "X-Test-Identity", "owner", "X-Session-ID", "blocked"); w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+	if w := send(h, "POST", "/v1/responses", body, "X-Session-ID", "bad/id"); w.Code != 400 {
+		t.Fatal(w.Code)
+	}
+	w := send(h, "POST", "/v1/responses?async=true", body, headers...)
+	path := w.Header().Get("Location")
+	if w.Code != 202 || path == "" || strings.Contains(w.Body.String(), "private") {
+		t.Fatal(w.Code, w.Body)
+	}
+	for _, tc := range []struct{ method, path string }{
+		{"POST", "/v1/responses"}, {"GET", "/sessions/authorized"}, {"DELETE", "/sessions/authorized"},
+		{"GET", path}, {"GET", path + "?stream=true"}, {"POST", path}, {"DELETE", path},
+	} {
+		w := send(h, tc.method, tc.path, body, "X-Session-ID", "authorized")
+		if w.Code != 403 || strings.Contains(w.Body.String(), "private") {
+			t.Fatal(tc, w.Code, w.Body)
+		}
+	}
+	for _, suffix := range []string{"?stream=true", "", "?result=true"} {
+		w := send(h, "GET", path+suffix, "", headers...)
+		if w.Code != 200 || strings.Contains(w.Body.String(), "private") || !strings.Contains(w.Body.String(), "visible") || !strings.Contains(w.Body.String(), "chosen") {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	got, err := svc.GetRunByID(t.Context(), "authorized", w.Header().Get("X-Run-ID"))
+	if err != nil || got.Metadata["business"] != "private metadata" || a.calls.Load() != 1 {
+		t.Fatal(got, err)
+	}
+	if w := send(h, "POST", path, `{"interrupt_id":"x"}`+strings.Repeat(" ", 100), headers...); w.Code != 413 {
+		t.Fatal(w.Code, w.Body)
+	}
+}
+
+type failedAgent struct{ testAgent }
+
+func (*failedAgent) Run(context.Context, *adk.AgentInput, ...adk.AgentRunOption) *adk.AsyncIterator[*adk.AgentEvent] {
+	iter, gen := adk.NewAsyncIteratorPair[*adk.AgentEvent]()
+	defer gen.Close()
+	gen.Send(&adk.AgentEvent{Err: fmt.Errorf("private provider diagnostics")})
+	return iter
+}
+
+func TestProviderFailureStaysPrivate(t *testing.T) {
+	db := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	defer db.Close()
+	svc := einoai.NewService(db)
+	h := httpapi.New(svc, httpapi.Config{Agent: &failedAgent{}})
+	w := send(h, "POST", "/v1/responses", `{"input":"hello"}`)
+	if w.Code != 500 || strings.Contains(w.Body.String(), "private") {
+		t.Fatal(w.Code, w.Body)
+	}
+	for _, suffix := range []string{"", "?stream=true", "?result=true"} {
+		result := send(h, "GET", w.Header().Get("Location")+suffix, "")
+		if !strings.Contains(result.Body.String(), "run failed") || strings.Contains(result.Body.String(), "private") {
+			t.Fatal(result.Body)
+		}
+	}
+	got, err := svc.GetRunByID(t.Context(), w.Header().Get("X-Session-ID"), w.Header().Get("X-Run-ID"))
+	if err != nil || !strings.Contains(got.Error, "private") {
+		t.Fatal(got, err)
+	}
+}

@@ -151,7 +151,7 @@ func consume(ctx context.Context, req Request, stream einoai.EventStream, emit e
 				continue
 			}
 			result.Output, result.Usage, result.FinishReason = d.Output, d.Usage, d.FinishReason
-			if d.FinishReason == "error" && runErr == nil {
+			if (d.FinishReason == "error" || d.FinishReason == "failed") && runErr == nil {
 				runErr = errors.New("agent failed")
 			}
 			if err := resp.finish(emit, text.String(), result, runErr); err != nil {

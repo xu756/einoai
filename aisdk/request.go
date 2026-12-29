@@ -1,9 +1,10 @@
 package aisdk
 
 import (
-	"encoding/json"
 	"errors"
 	"io"
+
+	"github.com/xu756/einoai/internal/jsonbody"
 )
 
 // CreateRunRequest is the AI SDK / assistant-ui request body.
@@ -45,7 +46,7 @@ type Part struct {
 // DecodeCreateRunRequest decodes a create-run request body.
 func DecodeCreateRunRequest(body io.Reader) (CreateRunRequest, error) {
 	var req CreateRunRequest
-	if err := json.NewDecoder(body).Decode(&req); err != nil {
+	if err := jsonbody.Decode(body, &req, false); err != nil {
 		return req, err
 	}
 	if len(req.Messages) == 0 {

@@ -428,3 +428,23 @@ func TestCollectChatCompletionReturnsOutputAfterRunError(t *testing.T) {
 		t.Fatalf("expected partial Eino output after error, got %#v", got)
 	}
 }
+
+func TestNoSuccessfulAnswerWithoutTerminalEvent(t *testing.T) {
+	for _, events := range [][]*einoai.RunEvent{
+		{{Type: einoai.EventTextDelta, Data: einoai.TextData{Delta: "partial"}}},
+		{{Type: einoai.EventFinish, Data: einoai.FinishData{FinishReason: "tool_calls"}}},
+		{{Type: einoai.EventFinish, Data: einoai.FinishData{FinishReason: "error"}}},
+		{{Type: einoai.EventFinish}},
+	} {
+		var buf bytes.Buffer
+		req := ChatCompletionsRequest{}
+		body, _, err := CollectChatCompletion(t.Context(), req, &sliceEventStream{events: events})
+		if err == nil || body != nil {
+			t.Errorf("got successful result %v", body)
+		}
+		_, err = WriteChatCompletionStreamTo(t.Context(), &buf, nil, req, &sliceEventStream{events: events})
+		if err == nil || !strings.Contains(buf.String(), `"error"`) || strings.Contains(buf.String(), `"finish_reason":"stop"`) {
+			t.Errorf("missing stream error: %v %s", err, buf.String())
+		}
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/cloudwego/eino/schema"
+	"github.com/xu756/einoai/internal/jsonbody"
 )
 
 // Request accepts either a JSON string or a list of input items.
@@ -53,13 +54,8 @@ type inputPart struct {
 
 func DecodeRequest(body io.Reader) (Request, error) {
 	var req Request
-	decoder := json.NewDecoder(body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&req); err != nil {
+	if err := jsonbody.Decode(body, &req, true); err != nil {
 		return req, err
-	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		return req, errors.New("expected one JSON request")
 	}
 	return req, req.validate()
 }

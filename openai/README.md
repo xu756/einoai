@@ -4,6 +4,10 @@
 
 `DecodeChatCompletionsRequest` 和 `ToSchemaMessages` 转换文本、多模态消息、工具调用历史及结构化推理。Eino Agent 负责执行工具。公开输出只含可见文字、终止原因与用量。完整 Eino 消息留在 Go 返回值和生命周期回调中。
 
+内置 HTTP 入口只生成一个候选。支持 `model`、`temperature`、`top_p`、`max_tokens` 或 `max_completion_tokens`。同一请求只传一个 token 上限。`stop` 接受一个字符串或最多四个非空字符串，由 Eino 的模型适配器处理。示例的 Responses 上游不支持停止词，使用该上游时请省略 `stop`。
+
+`n` 非 1、客户端工具配置、`response_format`、`logit_bias` 和惩罚参数会返回 400。历史里的 assistant 工具调用和 tool 结果仍然支持。独立转换器可供自己实现这些选项的项目使用。
+
 自行实现 handler 时，对同一条订阅只选择一种消费方式。
 
 ```go

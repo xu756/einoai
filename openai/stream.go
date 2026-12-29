@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -87,36 +88,31 @@ func WriteChatCompletionStreamErrorTo(writer io.Writer, flush FlushFunc, err err
 // the OpenAI wire protocol; callers can persist them after the stream finishes.
 func WriteChatCompletionStreamTo(ctx context.Context, writer io.Writer, flush FlushFunc, req ChatCompletionsRequest, stream einoai.EventStream) (*einoai.StreamResult, error) {
 	out := chatCompletionStreamWriter{writer: writer, flush: flush}
-	state := newStreamState(req)
-	started := false
+	var state *streamState
 	return sse.Forward(ctx, stream, func(ev *einoai.RunEvent) (bool, error) {
-		if !started {
-			if ev.RunID != "" {
-				state.completionID = "chatcmpl-" + ev.RunID
-			}
-			if !ev.CreatedAt.IsZero() {
-				state.created = ev.CreatedAt.Unix()
-			}
+		if state == nil {
+			state = newStreamState(req, ev)
 			if err := out.writeChunk(state.chunk([]choice{{Index: 0, Delta: delta{Role: "assistant"}}}, nil)); err != nil {
 				return false, err
 			}
-			started = true
 		}
 		return writeEvent(out, state, ev)
 	}, out.writeDone, out.writeStreamError)
 }
 
-func newStreamState(req ChatCompletionsRequest) *streamState {
-	modelName := req.Model
-	if modelName == "" {
-		modelName = "gpt-4"
+func newStreamState(req ChatCompletionsRequest, first *einoai.RunEvent) *streamState {
+	id, created := first.RunID, first.CreatedAt
+	if id == "" {
+		id = fmt.Sprint(time.Now().UnixNano())
 	}
-	includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
+	if created.IsZero() {
+		created = time.Now()
+	}
 	return &streamState{
-		completionID: "chatcmpl-" + fmt.Sprintf("%d", time.Now().UnixNano()),
-		created:      time.Now().Unix(),
-		modelName:    modelName,
-		includeUsage: includeUsage,
+		completionID: "chatcmpl-" + id,
+		created:      created.Unix(),
+		modelName:    req.Model,
+		includeUsage: req.StreamOptions != nil && req.StreamOptions.IncludeUsage,
 	}
 }
 
@@ -176,18 +172,25 @@ func CollectChatCompletion(ctx context.Context, req ChatCompletionsRequest, stre
 	var content strings.Builder
 	var finalUsage *usage
 	var streamErr error
+	var state *streamState
 	finishReason := "stop"
 collect:
 	for {
 		ev, err := stream.Next(ctx)
 		if err == io.EOF {
-			break
+			if streamErr != nil {
+				return nil, output, streamErr
+			}
+			return nil, output, io.ErrUnexpectedEOF
 		}
 		if err != nil {
 			return nil, output, err
 		}
 		if ev == nil {
 			continue
+		}
+		if state == nil {
+			state = newStreamState(req, ev)
 		}
 		switch ev.Type {
 		case einoai.EventTextDelta:
@@ -198,7 +201,13 @@ collect:
 			// reasoning event. Keep those details in FinishData.Output instead of
 			// leaking provider-specific fields into the OpenAI wire response.
 		case einoai.EventFinish:
-			data, _ := einoai.DecodeEventData[einoai.FinishData](ev)
+			data, ok := einoai.DecodeEventData[einoai.FinishData](ev)
+			if !ok {
+				return nil, output, errors.New("invalid finish event")
+			}
+			if streamErr == nil && (data.FinishReason == "error" || data.FinishReason == "failed") {
+				streamErr = errors.New("agent failed")
+			}
 			if einoai.IsToolStep(data.FinishReason) {
 				continue
 			}
@@ -225,9 +234,9 @@ collect:
 		"content": content.String(),
 	}
 	body := map[string]any{
-		"id":      "chatcmpl-" + fmt.Sprintf("%d", time.Now().UnixNano()),
+		"id":      state.completionID,
 		"object":  "chat.completion",
-		"created": time.Now().Unix(),
+		"created": state.created,
 		"model":   req.Model,
 		"choices": []map[string]any{{
 			"index":         0,
@@ -257,9 +266,7 @@ func writeEvent(w chatCompletionStreamWriter, state *streamState, ev *einoai.Run
 		return false, nil
 	case einoai.EventFinish:
 		data, _ := einoai.DecodeEventData[einoai.FinishData](ev)
-		if data.FinishReason != "" {
-			finishReason = normalizeFinishReason(data.FinishReason)
-		}
+		finishReason = normalizeFinishReason(data.FinishReason)
 		// Tool calls are executed inside the Eino agent. An intermediate
 		// tool_calls finish marker would prematurely terminate an OpenAI client
 		// choice, so only the terminal agent step gets a finish_reason.
@@ -303,7 +310,7 @@ func normalizeFinishReason(reason string) string {
 	switch reason {
 	case "", "stop":
 		return "stop"
-	case "length":
+	case "length", "max_output_tokens":
 		return "length"
 	case "tool_calls", "tool-calls":
 		return "tool_calls"

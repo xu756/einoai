@@ -95,7 +95,7 @@ func TestRedisStoreReadsTerminalRunEventsByRunID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	found, err := store.getRunForEvents(ctx, "s1", "r1")
+	found, err := store.getRun(ctx, "s1", "r1")
 	if err != nil {
 		t.Fatal(err)
 	}

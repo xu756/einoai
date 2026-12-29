@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"sync"
 	"time"
@@ -170,43 +171,36 @@ func (s *service) DeleteSession(ctx context.Context, sessionID string) error {
 }
 
 func (s *service) CancelRun(ctx context.Context, sessionID string, runID string) error {
-	if sessionID == "" {
-		return errors.New("sessionID is required")
-	}
-	if runID == "" {
-		return errors.New("runID is required")
-	}
-	run, err := s.store.getRun(ctx, sessionID, runID)
+	run, err := s.GetRunByID(ctx, sessionID, runID)
 	if err != nil {
 		return err
 	}
-	if run == nil || isTerminalRunStatus(run.Status) {
+	if isTerminalRunStatus(run.Status) {
 		return nil
 	}
-	if s.cancelActiveRun(runID) {
+	// Let the local worker persist partial output where possible. For a
+	// paused run, close the Redis pause before another instance can resume it.
+	if run.Status == RunStatusRunning && s.cancelActiveRun(runID) {
 		return nil
 	}
-	if err := s.appendFinish(ctx, sessionID, runID, "cancelled", nil, nil); err != nil {
-		return err
+	err = s.appendFinish(ctx, sessionID, runID, "cancelled", nil, nil)
+	if errors.Is(err, errRunTerminal) {
+		return nil
 	}
-	return nil
+	if err == nil {
+		s.cancelActiveRun(runID)
+	}
+	return err
 }
 
 func (s *service) SubscribeEvents(ctx context.Context, req SubscribeRequest) (EventStream, error) {
-	if req.SessionID == "" {
-		return nil, errors.New("sessionID is required")
-	}
-	if req.RunID == "" {
-		return nil, errors.New("runID is required")
-	}
-	run, err := s.store.getRun(ctx, req.SessionID, req.RunID)
+	run, err := s.GetRunByID(ctx, req.SessionID, req.RunID)
 	if err != nil {
 		return nil, err
 	}
-	if run == nil {
-		return nil, fmt.Errorf("%w: run %s for session %s", ErrRunNotFound, req.RunID, req.SessionID)
-	}
-	return newRedisEventStream(s.store, req.SessionID, req.RunID, req.AfterEventID), nil
+	stream := newRedisEventStream(s.store, req.SessionID, req.RunID, req.AfterEventID)
+	stream.terminal = isTerminalRunStatus(run.Status)
+	return stream, nil
 }
 
 func (s *service) executeRun(ctx context.Context, cancel context.CancelFunc, run *RunInfo, req CreateRunRequest) {
@@ -216,27 +210,21 @@ func (s *service) executeRun(ctx context.Context, cancel context.CancelFunc, run
 	sessionID, runID := run.SessionID, run.RunID
 	persistCtx := detachContext(ctx)
 
-	if s.isRunDeleted(runID) {
-		return
-	}
-	if err := s.store.setRunStatus(persistCtx, sessionID, runID, RunStatusRunning, ""); err != nil {
-		return
-	}
-	if s.isRunDeleted(runID) {
-		return
-	}
-	if _, err := s.appendEvent(persistCtx, sessionID, runID, EventRunStarted, nil); err != nil {
-		return
-	}
-
-	watchCtx, stopWatch := context.WithCancel(context.Background())
-	defer stopWatch()
-	go s.watchRunLifecycle(watchCtx, sessionID, runID, cancel)
-
 	state := newRunEventBuilder(s, sessionID, runID)
-	err := state.runAgent(ctx, req)
+	err := s.startWorker(ctx, persistCtx, run, req, state, cancel)
 	if errors.Is(err, errSessionDeleted) || s.isRunDeleted(runID) {
 		return
+	}
+
+	// A provider can report an unsuccessful finish without returning a Go
+	// error. Treat those reasons the same as an explicit failure/cancellation.
+	if err == nil {
+		switch state.pendingFinish {
+		case "cancelled", "canceled":
+			err = context.Canceled
+		case "error", "failed":
+			err = errors.New("agent reported an unsuccessful finish")
+		}
 	}
 	if err == nil {
 		reason := state.pendingFinish
@@ -245,29 +233,68 @@ func (s *service) executeRun(ctx context.Context, cancel context.CancelFunc, run
 		}
 		err = state.writeFinish(persistCtx, reason, state.stepUsage)
 	}
+
 	switch {
+	case err == nil:
+		run.Status = RunStatusCompleted
 	case errors.Is(err, errRunTerminal):
-		// Another instance may have cancelled the run while we were writing.
+		// A remote cancellation already closed the stream.
+	case errors.Is(err, context.Canceled):
+		run.Status = RunStatusCancelled
+		err = s.finishCancelled(persistCtx, state, sessionID, runID)
+	default:
+		run.Status, run.Error = RunStatusFailed, err.Error()
+		err = s.finishFailed(persistCtx, state, sessionID, runID, err)
+	}
+	if errors.Is(err, ErrRunNotFound) || errors.Is(err, errSessionDeleted) || s.isRunDeleted(runID) {
+		return
+	}
+	if err != nil && !errors.Is(err, errRunTerminal) {
+		log.Printf("einoai: could not persist terminal state for run %s: %v", runID, err)
+		return
+	}
+	if req.OnTerminated == nil && req.OnCompleted == nil {
+		return
+	}
+	if errors.Is(err, errRunTerminal) {
 		stored, getErr := s.store.getRun(persistCtx, sessionID, runID)
 		if getErr != nil || stored == nil || stored.Status != RunStatusCancelled {
 			return
 		}
-		state.collectPartial(persistCtx, "cancelled")
+		if state.finishReason != "cancelled" {
+			state.collectPartial(persistCtx, "cancelled")
+		}
 		run = stored
-	case errors.Is(err, context.Canceled):
-		s.finishCancelled(persistCtx, state, sessionID, runID)
-		run.Status = RunStatusCancelled
-	case err != nil:
-		s.finishFailed(persistCtx, state, sessionID, runID, err)
-		run.Status, run.Error = RunStatusFailed, err.Error()
-	default:
-		run.Status = RunStatusCompleted
+	} else {
+		run.UpdatedAt = time.Now()
 	}
-	if s.isRunDeleted(runID) {
-		return
-	}
-	run.UpdatedAt = time.Now()
 	s.invokeRunHooks(persistCtx, req.OnCompleted, req.OnTerminated, newRunResult(run, req.Messages, state))
+}
+
+// Keep startup errors on the same terminal path as execution errors.
+func (s *service) startWorker(ctx, persistCtx context.Context, run *RunInfo, req CreateRunRequest, state *runEventBuilder, cancel context.CancelFunc) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("agent panic: %v", p)
+		}
+	}()
+	if err = s.store.setRunStatus(persistCtx, run.SessionID, run.RunID, RunStatusRunning, ""); err != nil {
+		return err
+	}
+	if _, err = s.appendEvent(persistCtx, run.SessionID, run.RunID, EventRunStarted, nil); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	go s.watchRunLifecycle(watchCtx, run.SessionID, run.RunID, cancel)
+	err = state.runAgent(ctx, req)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 func newRunResult(run *RunInfo, input []*schema.Message, state *runEventBuilder) *RunResult {
@@ -290,14 +317,18 @@ func newRunResult(run *RunInfo, input []*schema.Message, state *runEventBuilder)
 }
 
 func (s *service) watchRunLifecycle(ctx context.Context, sessionID, runID string, cancel context.CancelFunc) {
-	ticker := time.NewTicker(runLifecyclePollInterval)
+	interval := runLifecyclePollInterval
+	if ttl := s.store.ttl; ttl > 0 {
+		interval = min(interval, max(time.Millisecond, ttl/3))
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			run, err := s.store.getRun(ctx, sessionID, runID)
+			run, err := s.store.heartbeat(ctx, sessionID, runID)
 			if err != nil {
 				continue
 			}
@@ -321,18 +352,17 @@ func (state *runEventBuilder) collectPartial(ctx context.Context, reason string)
 	state.finishReason = reason
 }
 
-func (s *service) finishCancelled(ctx context.Context, state *runEventBuilder, sessionID, runID string) {
+func (s *service) finishCancelled(ctx context.Context, state *runEventBuilder, sessionID, runID string) error {
 	state.collectPartial(ctx, "cancelled")
-	_ = s.appendFinish(ctx, sessionID, runID, "cancelled", state.usage, cloneMessages(state.outputMessages))
+	return s.appendFinish(ctx, sessionID, runID, "cancelled", state.usage, state.outputMessages)
 }
 
-func (s *service) finishFailed(ctx context.Context, state *runEventBuilder, sessionID, runID string, runErr error) {
+func (s *service) finishFailed(ctx context.Context, state *runEventBuilder, sessionID, runID string, runErr error) error {
 	if runErr == nil {
-		return
+		return nil
 	}
 	state.collectPartial(ctx, "error")
-	_, _ = s.appendEvent(ctx, sessionID, runID, EventError, ErrorData{Message: runErr.Error()})
-	_ = s.appendTerminalFinish(ctx, sessionID, runID, "error", state.usage, cloneMessages(state.outputMessages), RunStatusFailed, runErr.Error())
+	return s.appendTerminalFinish(ctx, sessionID, runID, "error", state.usage, state.outputMessages, RunStatusFailed, runErr.Error())
 }
 
 func (s *service) appendEvent(ctx context.Context, sessionID, runID string, typ EventType, data any) (*RunEvent, error) {
@@ -352,29 +382,20 @@ func (s *service) appendEvent(ctx context.Context, sessionID, runID string, typ 
 }
 
 func (s *service) appendFinish(ctx context.Context, sessionID, runID string, reason string, usage *schema.TokenUsage, output []*schema.Message) error {
-	event := RunEvent{
-		SessionID: sessionID,
-		RunID:     runID,
-		Type:      EventFinish,
-		Data: FinishData{
-			FinishReason: reason,
-			Usage:        usage,
-			Output:       output,
-		},
-	}
 	if IsToolStep(reason) {
-		_, err := s.appendEvent(ctx, sessionID, runID, event.Type, event.Data)
+		_, err := s.appendEvent(ctx, sessionID, runID, EventFinish, FinishData{
+			FinishReason: reason, Usage: usage, Output: output,
+		})
 		return err
 	}
 	status := RunStatusCompleted
 	switch reason {
 	case "cancelled", "canceled":
 		status = RunStatusCancelled
-	case "error":
+	case "error", "failed":
 		status = RunStatusFailed
 	}
 	return s.appendTerminalFinish(ctx, sessionID, runID, reason, usage, output, status, "")
-
 }
 
 func (s *service) appendTerminalFinish(ctx context.Context, sessionID, runID, reason string, usage *schema.TokenUsage, output []*schema.Message, status RunStatus, errText string) error {
@@ -449,10 +470,9 @@ func (s *service) cancelActiveRun(runID string) bool {
 func (s *service) markRunDeleted(runID string) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
-	if s.deletedRuns == nil {
-		s.deletedRuns = make(map[string]struct{})
+	if s.runCancels[runID] != nil {
+		s.deletedRuns[runID] = struct{}{}
 	}
-	s.deletedRuns[runID] = struct{}{}
 }
 
 func (s *service) isRunDeleted(runID string) bool {

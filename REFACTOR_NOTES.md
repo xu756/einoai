@@ -26,3 +26,10 @@
 - `Service` 和 `RunLookupService` 方法集保持不变。`NewService` 的静态返回类型扩展为 `ResumableService`。直接接收返回值即可调用 `ResumeRun`。若将构造函数作为函数值保存，需同步更新签名。新增 `interrupted` 状态属于非终态。
 - `CreateRunRequest` 支持 `AgenticAgent` 和 `RunOptions`。原有 `Agent` 可继续使用。结构体字面量请按字段名初始化。
 - 输入历史仍由应用维护。每一步在读取完模型消息后结算 usage，包含可能晚于结束原因到达的用量分片。
+
+## 业务接入检查
+
+- 同步 Chat 和 Responses 请处理 HTTP 202。需要确认时，读取 `run.interrupt`，向 `Location` 提交答案，再用 `GET {Location}?result=true` 获取最终 JSON。保留原地址，避免重新调用模型。
+- `Config.Model` 会实际传入模型。检查允许使用的模型和[支持的 Chat 参数](openai/README.md)。非法角色、无效采样值和尾随 JSON 会在创建运行前返回 400。内联大文件可能需要调高 `Config.MaxBodyBytes`。
+- 多租户项目可配置 `Config.Authorize`。HTTP 查询仅返回协议相关 metadata，内部错误详情留给 Go 调用方。需要业务字段时使用 `GetRunByID` 或终态回调。
+- `CancelRun` 在目标不存在时返回 `ErrRunNotFound`。重复取消仍在保留期内的终态 run 继续成功。模型主动报告取消或失败时，`OnCompleted` 不再执行。

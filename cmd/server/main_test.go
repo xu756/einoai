@@ -33,7 +33,11 @@ func TestSDKRoundTrip(t *testing.T) {
 				if err := json.Unmarshal(body, &req); err != nil {
 					t.Error(err)
 				}
-				if req["stream"] != true || req["model"] != "requested" || !strings.Contains(string(body), "hello") {
+				wantModel := "requested"
+				if strings.Contains(string(body), "fallback hello") {
+					wantModel = "fallback"
+				}
+				if req["stream"] != true || req["model"] != wantModel || !strings.Contains(string(body), "hello") {
 					t.Errorf("unexpected upstream request %s %s", r.URL, body)
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
@@ -70,9 +74,51 @@ func TestSDKRoundTrip(t *testing.T) {
 			}
 			db := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
 			defer db.Close()
+			// The HTTP default must override the model adapter's original default.
+			cfg.Model = "fallback"
 			server := httptest.NewServer(httpapi.New(einoai.NewService(db), cfg))
 			defer server.Close()
 			client := openai.NewClient(option.WithAPIKey("test"), option.WithBaseURL(server.URL+"/api/v1"), option.WithMaxRetries(0))
+			chatParams := openai.ChatCompletionNewParams{
+				Model:               "requested",
+				Messages:            []openai.ChatCompletionMessageParamUnion{openai.UserMessage("hello")},
+				MaxCompletionTokens: openai.Int(60),
+			}
+			chat, err := client.Chat.Completions.New(ctx, chatParams)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(chat.Choices) != 1 || chat.Choices[0].Message.Content != "answer" || chat.Usage.TotalTokens != 5 {
+				t.Fatal(chat.RawJSON())
+			}
+			chatStream := client.Chat.Completions.NewStreaming(ctx, chatParams)
+			defer chatStream.Close()
+			var streamed string
+			for chatStream.Next() {
+				for _, choice := range chatStream.Current().Choices {
+					streamed += choice.Delta.Content
+				}
+			}
+			if err := chatStream.Err(); err != nil || streamed != "answer" {
+				t.Fatalf("chat stream: %v %q", err, streamed)
+			}
+
+			// No model supplied. A direct request tests the handler fallback
+			// independently of the SDK, which requires an explicit model.
+			fallback, err := http.NewRequestWithContext(ctx, "POST", server.URL+"/api/v1/responses", strings.NewReader(`{"input":"fallback hello","max_output_tokens":60}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := server.Client().Do(fallback)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(res.Body)
+			res.Body.Close()
+			if err != nil || res.StatusCode != 200 || !strings.Contains(string(data), `"model":"fallback"`) {
+				t.Fatalf("default model: %v %s", err, data)
+			}
+
 			params := responses.ResponseNewParams{Model: "requested", Input: responses.ResponseNewParamsInputUnion{OfString: openai.String("hello")}, MaxOutputTokens: openai.Int(60)}
 			result, err := client.Responses.New(ctx, params)
 			if err != nil {

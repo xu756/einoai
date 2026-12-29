@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/xu756/einoai/internal/jsonbody"
 )
 
 // ChatCompletionsRequest is an OpenAI-compatible chat completions request.
@@ -71,7 +73,7 @@ type FunctionCall struct {
 // DecodeChatCompletionsRequest decodes an OpenAI chat completions body.
 func DecodeChatCompletionsRequest(body io.Reader) (ChatCompletionsRequest, error) {
 	var req ChatCompletionsRequest
-	if err := json.NewDecoder(body).Decode(&req); err != nil {
+	if err := jsonbody.Decode(body, &req, false); err != nil {
 		return req, err
 	}
 	if len(req.Messages) == 0 {

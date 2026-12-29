@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,6 +16,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/xu756/einoai"
 	"github.com/xu756/einoai/aisdk"
+	"github.com/xu756/einoai/internal/jsonbody"
 	"github.com/xu756/einoai/internal/sse"
 	"github.com/xu756/einoai/openai"
 	"github.com/xu756/einoai/responses"
@@ -28,8 +29,13 @@ type Config struct {
 	Model        string
 	Agent        adk.Agent
 	AgenticAgent adk.TypedAgent[*schema.AgenticMessage]
+	// MaxBodyBytes limits each create or resume request. Zero defaults to 16 MiB.
+	MaxBodyBytes int64
+	// Authorize checks the resolved session on every operation. A non-nil
+	// error denies access with HTTP 403. Authenticate the caller in middleware.
+	Authorize func(*http.Request, string) error
 	// Configure runs before submission and can set hooks, choose an agent,
-	// restrict models or attach metadata. Keep the protocol settings intact.
+	// restrict models or attach metadata. Its validation errors are public.
 	Configure func(*http.Request, *einoai.CreateRunRequest) error
 }
 
@@ -40,6 +46,9 @@ type handler struct {
 
 func New(svc einoai.ResumableService, cfg Config) http.Handler {
 	cfg.Prefix = strings.TrimRight(cfg.Prefix, "/")
+	if cfg.MaxBodyBytes <= 0 {
+		cfg.MaxBodyBytes = 16 << 20
+	}
 	h := handler{svc: svc, config: cfg}
 	mux := http.NewServeMux()
 	for path, protocol := range map[string]string{"/usechat/completions": ui, "/v1/chat/completions": chat, "/v1/responses": response} {
@@ -47,33 +56,47 @@ func New(svc einoai.ResumableService, cfg Config) http.Handler {
 	}
 	session := cfg.Prefix + "/sessions/{session}"
 	run := session + "/runs/{run}"
-	mux.HandleFunc("GET "+session, h.current)
-	mux.HandleFunc("DELETE "+session, h.delete)
-	mux.HandleFunc("GET "+run, h.get)
-	mux.HandleFunc("POST "+run, h.resume)
-	mux.HandleFunc("DELETE "+run, h.cancel)
-	return mux
+	mux.HandleFunc("GET "+session, h.session(h.current))
+	mux.HandleFunc("DELETE "+session, h.session(h.delete))
+	mux.HandleFunc("GET "+run, h.session(h.get))
+	mux.HandleFunc("POST "+run, h.session(h.resume))
+	mux.HandleFunc("DELETE "+run, h.session(h.cancel))
+	return http.MaxBytesHandler(mux, cfg.MaxBodyBytes)
 }
 
 func (h handler) create(w http.ResponseWriter, r *http.Request, protocol string) {
-	in, err := decode(protocol, r.Body)
+	async, err := flag(r, "async")
 	if err != nil {
 		invalid(w, err)
 		return
 	}
-	if in.model == "" {
-		in.model = h.config.Model
+	in, err := decode(protocol, r.Body, h.config.Model)
+	if err != nil {
+		invalid(w, err)
+		return
 	}
 	sid := openai.ResolveSessionID(openai.ChatCompletionsRequest{}, r.Header.Get("X-Session-ID"), r.URL.Query().Get("sessionId"), in.session)
-	req := einoai.CreateRunRequest{SessionID: sid, Messages: in.messages, Agent: h.config.Agent, AgenticAgent: h.config.AgenticAgent, RunOptions: in.options, Metadata: in.settings()}
+	if !h.authorize(w, r, sid) {
+		return
+	}
+	req := einoai.CreateRunRequest{
+		SessionID: sid, Messages: in.messages, RunOptions: in.options,
+		Agent: h.config.Agent, AgenticAgent: h.config.AgenticAgent,
+		Metadata: in.settings(),
+	}
 	if h.config.Configure != nil {
 		if err := h.config.Configure(r, &req); err != nil {
 			invalid(w, err)
 			return
 		}
+		// Business metadata must not override the settings required for replay.
+		metadata := make(map[string]any, len(req.Metadata)+4)
+		maps.Copy(metadata, req.Metadata)
+		delete(metadata, "response_metadata")
+		maps.Copy(metadata, in.settings())
+		req.Metadata = metadata
 	}
-	if req.SessionID == "" || req.SessionID == "." || req.SessionID == ".." || strings.ContainsAny(req.SessionID, "/\r\n") {
-		invalid(w, errors.New("invalid session ID"))
+	if req.SessionID != sid && !h.authorize(w, r, req.SessionID) {
 		return
 	}
 	run, err := h.svc.CreateRun(r.Context(), req)
@@ -82,8 +105,8 @@ func (h handler) create(w http.ResponseWriter, r *http.Request, protocol string)
 		return
 	}
 	h.headers(w, run)
-	if r.URL.Query().Get("async") == "true" {
-		writeJSON(w, http.StatusAccepted, map[string]any{"run": run})
+	if async {
+		writeRun(w, http.StatusAccepted, run)
 		return
 	}
 	h.render(w, r, run, in.format, in.stream, -1)
@@ -105,7 +128,7 @@ func (h handler) current(w http.ResponseWriter, r *http.Request) {
 	if run != nil {
 		h.headers(w, run)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"run": run})
+	writeRun(w, http.StatusOK, run)
 }
 
 func (h handler) get(w http.ResponseWriter, r *http.Request) {
@@ -120,8 +143,23 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 		invalid(w, err)
 		return
 	}
-	if after < 0 && r.URL.Query().Get("stream") != "true" && !strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
-		writeJSON(w, http.StatusOK, map[string]any{"run": run})
+	streaming, err := flag(r, "stream")
+	if err != nil {
+		invalid(w, err)
+		return
+	}
+	result, err := flag(r, "result")
+	if err != nil {
+		invalid(w, err)
+		return
+	}
+	streaming = streaming || after >= 0 || strings.Contains(r.Header.Get("Accept"), "text/event-stream")
+	if streaming && result {
+		invalid(w, errors.New("result cannot be combined with streaming or a cursor"))
+		return
+	}
+	if !streaming && !result {
+		writeRun(w, http.StatusOK, run)
 		return
 	}
 	f, err := savedFormat(run.Metadata)
@@ -129,39 +167,62 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 		invalid(w, err)
 		return
 	}
-	h.render(w, r, run, f, true, after)
+	if result {
+		if f.protocol == ui {
+			invalid(w, errors.New("use stream=true for AI SDK"))
+			return
+		}
+		switch run.Status {
+		case einoai.RunStatusQueued, einoai.RunStatusRunning, einoai.RunStatusInterrupted:
+			writeRun(w, http.StatusAccepted, run)
+			return
+		}
+	}
+	if r.Method == http.MethodHead {
+		if streaming {
+			sse.Headers(w.Header())
+		} else {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		}
+		return
+	}
+	h.render(w, r, run, f, streaming, after)
 }
 
 func (h handler) resume(w http.ResponseWriter, r *http.Request) {
 	var req einoai.ResumeRequest
-	d := json.NewDecoder(r.Body)
-	d.DisallowUnknownFields()
-	if err := d.Decode(&req); err != nil {
+	if err := jsonbody.Decode(r.Body, &req, true); err != nil {
 		invalid(w, err)
 		return
 	}
-	if req.InterruptID == "" || d.Decode(new(any)) != io.EOF {
+	if req.InterruptID == "" {
 		invalid(w, errors.New("expected one resume request with interrupt_id"))
 		return
 	}
 	accepted(w, h.svc.ResumeRun(r.Context(), r.PathValue("session"), r.PathValue("run"), req))
 }
+
 func (h handler) cancel(w http.ResponseWriter, r *http.Request) {
 	accepted(w, h.svc.CancelRun(r.Context(), r.PathValue("session"), r.PathValue("run")))
 }
+
 func (h handler) delete(w http.ResponseWriter, r *http.Request) {
 	accepted(w, h.svc.DeleteSession(r.Context(), r.PathValue("session")))
 }
 
 func (h handler) render(w http.ResponseWriter, r *http.Request, run *einoai.RunInfo, f format, streaming bool, after int64) {
 	ctx := r.Context()
-	events, err := h.svc.SubscribeEvents(ctx, einoai.SubscribeRequest{SessionID: run.SessionID, RunID: run.RunID})
+	raw, err := h.svc.SubscribeEvents(ctx, einoai.SubscribeRequest{SessionID: run.SessionID, RunID: run.RunID})
 	if err != nil {
 		failure(w, err)
 		return
 	}
-	defer events.Close()
-	cc := openai.ChatCompletionsRequest{Model: f.model, Stream: streaming, StreamOptions: &openai.StreamOptions{IncludeUsage: f.includeUsage}}
+	defer raw.Close()
+	events := clientStream{EventStream: raw, stopAtPause: !streaming && r.Method == http.MethodPost}
+	cc := openai.ChatCompletionsRequest{
+		Model: f.model, Stream: streaming,
+		StreamOptions: &openai.StreamOptions{IncludeUsage: f.includeUsage},
+	}
 	resp := responses.Request{Model: f.model, Stream: streaming, Metadata: f.metadata}
 	if !streaming {
 		var body any
@@ -169,6 +230,15 @@ func (h handler) render(w http.ResponseWriter, r *http.Request, run *einoai.RunI
 			body, _, err = responses.Collect(ctx, resp, events)
 		} else {
 			body, _, err = openai.CollectChatCompletion(ctx, cc, events)
+		}
+		if errors.Is(err, errInterrupted) {
+			current, lookupErr := h.svc.GetRunByID(ctx, run.SessionID, run.RunID)
+			if lookupErr != nil {
+				failure(w, lookupErr)
+				return
+			}
+			writeRun(w, http.StatusAccepted, current)
+			return
 		}
 		if err != nil {
 			failure(w, err)
@@ -202,7 +272,16 @@ func accepted(w http.ResponseWriter, err error) {
 	}
 	writeJSON(w, http.StatusAccepted, map[string]bool{"ok": true})
 }
-func invalid(w http.ResponseWriter, err error) { writeError(w, http.StatusBadRequest, err) }
+
+func invalid(w http.ResponseWriter, err error) {
+	var limit *http.MaxBytesError
+	if errors.As(err, &limit) {
+		writeError(w, http.StatusRequestEntityTooLarge, err)
+		return
+	}
+	writeError(w, http.StatusBadRequest, err)
+}
+
 func failure(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -214,9 +293,10 @@ func failure(w http.ResponseWriter, err error) {
 	case errors.Is(err, einoai.ErrInvalidTarget):
 		invalid(w, err)
 	default:
-		writeError(w, http.StatusInternalServerError, err)
+		writeError(w, http.StatusInternalServerError, errRunFailed)
 	}
 }
+
 func writeError(w http.ResponseWriter, status int, err error) {
 	kind := "invalid_request_error"
 	if status >= 500 {
@@ -224,7 +304,9 @@ func writeError(w http.ResponseWriter, status int, err error) {
 	}
 	writeJSON(w, status, map[string]any{"error": map[string]any{"type": kind, "message": err.Error()}})
 }
+
 func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)

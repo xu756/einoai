@@ -41,7 +41,7 @@ func toSchemaMessages(m Message) ([]*schema.Message, error) {
 		msg := &schema.Message{Role: schema.System, Content: textFromParts(m.Parts)}
 		attachUIExtra(msg, m)
 		return []*schema.Message{msg}, nil
-	default:
+	case "user":
 		msg := &schema.Message{
 			Role: schema.User,
 		}
@@ -53,6 +53,8 @@ func toSchemaMessages(m Message) ([]*schema.Message, error) {
 		}
 		attachUIExtra(msg, m)
 		return []*schema.Message{msg}, nil
+	default:
+		return nil, fmt.Errorf("unsupported message role %q", m.Role)
 	}
 }
 

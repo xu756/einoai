@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/adk"
-	"github.com/redis/go-redis/v9"
 )
 
 // ResumableService also supports explicit Eino ADK interrupts. Closing an SSE
@@ -99,6 +98,17 @@ func (b *runEventBuilder) awaitResume(ctx context.Context, info *adk.InterruptIn
 	}
 	// The reply can arrive at any instance. Waiting stays subject to the original
 	// run timeout and cancellation, and never holds a Redis connection open.
+	// Consume a pending answer only while this run can still continue.
+	// Deletion or cancellation must win over an unconsumed answer.
+	const consume = `
+local status = redis.call("HGET", KEYS[1], "status")
+if not status then return "__deleted__" end
+if status == "interrupted" then return "" end
+if status ~= "running" then return "__terminal__" end
+local answer = redis.call("HGET", KEYS[1], "resume")
+if not answer then return "" end
+redis.call("HDEL", KEYS[1], "resume")
+return answer`
 	key := runMetaKey(b.sessionID, b.runID)
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
@@ -107,18 +117,20 @@ func (b *runEventBuilder) awaitResume(ctx context.Context, info *adk.InterruptIn
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-ticker.C:
-			data, err := b.service.store.rdb.HGet(ctx, key, "resume").Bytes()
-			if err == redis.Nil {
-				continue
-			}
+			data, err := b.service.store.rdb.Eval(ctx, consume, []string{key}).Text()
 			if err != nil {
 				return nil, err
 			}
-			if err := b.service.store.rdb.HDel(ctx, key, "resume").Err(); err != nil {
-				return nil, err
+			switch data {
+			case "":
+				continue
+			case "__deleted__":
+				return nil, errSessionDeleted
+			case "__terminal__":
+				return nil, errRunTerminal
 			}
 			var targets map[string]any
-			if err := json.Unmarshal(data, &targets); err != nil {
+			if err := json.Unmarshal([]byte(data), &targets); err != nil {
 				return nil, err
 			}
 			return targets, nil

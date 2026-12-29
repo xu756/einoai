@@ -4,7 +4,7 @@
 
 - 只需要对话时，向对应协议的入口发一次 POST。
 - 要断线续读时，保存响应头里的 `Location` 和最近收到的 SSE `id`。
-- 要等待人工确认时，让 Agent 或工具主动中断，向同一个 `Location` 提交答案。
+- 等待人工确认时，向同一个 `Location` 提交答案。Chat 和 Responses 的同步请求会先返回 202，之后可用 `GET {Location}?result=true` 取最终 JSON。
 - 要持久化会话时，在 `OnTerminated` 中保存输入、输出和累计用量。会话历史由业务方管理。
 
 **从旧版本升级**请先看[迁移表](REFACTOR_NOTES.md)。旧版按协议重复的 sessions 路由已合并。Chat Completions 需要流式输出时，请显式传 `"stream": true`。
@@ -35,7 +35,7 @@ func Handler(db *redis.Client, agent adk.Agent) http.Handler {
 }
 ```
 
-返回值是标准 `http.Handler`。可以直接挂到 `http.ServeMux`，也可以用 `gin.WrapH` 接入 Gin。使用 Eino 新的 typed agent 时，把 `Agent` 换成 `AgenticAgent`。两者只填一个。`Model` 是默认对外显示的模型名，上游默认模型要在构造模型时同步配置。请求里的 `model` 会作为 Eino 模型选项传入。
+返回值是标准 `http.Handler`。可以直接挂到 `http.ServeMux`，也可以用 `gin.WrapH` 接入 Gin。使用 Eino 新的 typed agent 时，把 `Agent` 换成 `AgenticAgent`。两者只填一个。请求的 `model` 优先，省略时采用 `Config.Model`。两者都会作为 Eino 模型选项传入。都为空时使用 Agent 自身配置，响应不会猜测模型名。
 
 `httpapi.Config.Configure` 在创建 run 前执行，可按请求选择 agent、校验模型或设置回调。例如在上面的配置中加入以下字段。
 
@@ -48,7 +48,15 @@ Configure: func(r *http.Request, req *einoai.CreateRunRequest) error {
 },
 ```
 
-示例服务没有内置租户鉴权。生产项目应在整个 handler 外面校验请求身份、会话归属和允许使用的模型，覆盖创建、订阅、恢复、取消和删除。`Configure` 仅在创建时运行。`X-Session-ID` 和 `Location` 用于定位 run，不能代替鉴权。
+示例服务没有内置租户鉴权。生产项目应先在中间件中验证调用者身份，再用 `Config.Authorize` 校验会话归属和操作权限。这个回调默认关闭。创建、查询、重连、提交答案、取消和删除都经过它。创建时先校验解析出的会话 ID，若 `Configure` 改写了 ID，还会校验新值。由服务端生成临时 ID 时，业务也要处理首次授权。
+
+```go
+Authorize: func(r *http.Request, sessionID string) error {
+    return sessions.CheckAccess(r.Context(), sessionID, r.Method)
+},
+```
+
+`Configure` 仅在创建时运行，适合限制模型和绑定业务回调。它返回的校验错误对客户端可见。`X-Session-ID` 和 `Location` 是定位信息，不能代替鉴权。请求体默认上限为 16 MiB，包含图片等内联数据。可用 `Config.MaxBodyBytes` 调整。
 
 ## 本地运行
 
@@ -104,9 +112,9 @@ defer events.Close()
 
 - 同一个 session 最多一个活动 run，包括等待确认的 run。Redis 原子占位，冲突可用 `errors.Is(err, einoai.ErrRunActive)` 判断。
 - 请求断开只关闭订阅。run 保留请求 context 的值，受 `WithRunTimeout` 限制，默认 10 分钟，包含等待确认的时间。传非正数可关闭超时。
-- Redis 保存 run 元数据、当前运行指针和事件流。流中包含工具事件与结束时的完整或部分输出。`WithRedisTTL` 默认 1 小时，非正数表示不过期。TTL 应长于最长无事件时段。
+- Redis 保存 run 元数据、当前运行指针和事件流。流中包含工具事件与结束时的完整或部分输出。`WithRedisTTL` 默认 1 小时，非正数表示不过期。执行进程会在等待模型或人工确认期间续期，结束后按 TTL 保留。TTL 要为 Redis 延迟和进程调度留出余量。
 - Eino 检查点保存在执行进程内。其他实例可通过 Redis 递交恢复数据。执行进程退出后，仍可读取留存的事件，无法接管未完成的执行。遇到失去执行进程的 run，可取消或等待 TTL。
-- `OnCompleted` 仅成功时调用。`OnTerminated` 用于完成、失败和取消，可获得部分输出。删除会话不触发持久化。回调在执行进程内运行，错误交给 `WithCompletionErrorHandler`。业务写入请按 run ID 做幂等。
+- `OnCompleted` 仅成功时调用。`OnTerminated` 用于完成、失败和取消，可获得部分输出。删除仍在执行的会话不会触发新的历史写入回调。已执行的写入由业务自行管理。回调在执行进程内运行，错误交给 `WithCompletionErrorHandler`。业务写入请按 run ID 做幂等。
 - 文本中的 `<think>` 原样传递，不解析也不删除。推理事件来自模型的结构化字段。旧模型若把私密推理写进正文，须在上游关闭这种输出或自行过滤。
 
 ## 验证
@@ -117,4 +125,8 @@ go test -race ./...
 go vet ./...
 ```
 
-测试使用 miniredis、真实 Eino Agent、OpenAI Go SDK 及本地模拟的模型 HTTP 服务，不需要外部 API 密钥。
+默认测试使用 miniredis、真实 Eino Agent、OpenAI Go SDK 及本地模拟的模型 HTTP 服务，不需要外部 API 密钥。还可以针对独立的本地测试 Redis 验证长时间暂停、会话独占和跨实例恢复。
+
+```sh
+EINOAI_TEST_REDIS_ADDR=127.0.0.1:6379 go test -count=1 -run TestRedisPauseAcrossInstances .
+```
