@@ -1,27 +1,44 @@
 package einoai
 
-import "testing"
+import (
+	"context"
+	"github.com/cloudwego/eino/schema"
+	"testing"
+)
 
-func TestThinkSplitterHandlesSplitTags(t *testing.T) {
-	var splitter thinkSplitter
-	var parts []contentPart
-
-	for _, chunk := range []string{"hello <thi", "nk>why", "</thi", "nk> world"} {
-		parts = append(parts, splitter.feed(chunk)...)
+func TestOnlyStructuredReasoningIsSeparated(t *testing.T) {
+	store, cleanup := newTestRedisStore(t)
+	defer cleanup()
+	ctx := context.Background()
+	if err := store.initRun(ctx, &RunInfo{SessionID: "s", RunID: "r", Status: RunStatusRunning}); err != nil {
+		t.Fatal(err)
 	}
-	parts = append(parts, splitter.flush()...)
-
-	want := []contentPart{
-		{text: "hello "},
-		{reasoning: true, text: "why"},
-		{text: " world"},
-	}
-	if len(parts) != len(want) {
-		t.Fatalf("expected %d parts, got %#v", len(want), parts)
-	}
-	for i := range want {
-		if parts[i] != want[i] {
-			t.Fatalf("part %d: expected %#v, got %#v", i, want[i], parts[i])
+	b := newRunEventBuilder(&service{store: store}, "s", "r")
+	for _, msg := range []*schema.Message{
+		{Role: schema.Assistant, ReasoningContent: "native", Content: "<thi"},
+		{Content: "nk>literal</think>"},
+		{Content: "<th"},
+	} {
+		if err := b.writeMessage(ctx, msg); err != nil {
+			t.Fatal(err)
 		}
+	}
+	events, err := store.readAfter(ctx, "s", "r", "0-0", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text, reasoning string
+	for _, e := range events {
+		switch e.Type {
+		case EventTextDelta:
+			d, _ := DecodeEventData[TextData](e)
+			text += d.Delta
+		case EventReasoningDelta:
+			d, _ := DecodeEventData[ReasoningData](e)
+			reasoning += d.Delta
+		}
+	}
+	if text != "<think>literal</think><th" || reasoning != "native" {
+		t.Fatalf("text=%q reasoning=%q", text, reasoning)
 	}
 }

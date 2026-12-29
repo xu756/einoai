@@ -8,7 +8,7 @@ tmp_dir = "tmp"
 [build]
   args_bin = []
   bin = "./cmd/server/tmp/main"
-  cmd = "go build -o cmd/server/tmp/main cmd/server/main.go"
+  cmd = "go build -o cmd/server/tmp/main ./cmd/server"
   delay = 1000
   entrypoint = ["./cmd/server/tmp/main"]
   exclude_dir = ["assets", "tmp", "vendor", "testdata"]

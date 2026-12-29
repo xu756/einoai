@@ -193,7 +193,7 @@ func (s *redisStore) getCurrentRun(ctx context.Context, sessionID string) (*RunI
 		return nil, err
 	}
 	if run == nil {
-		_ = s.rdb.Del(ctx, currentRunKey(sessionID)).Err()
+		_ = s.clearCurrentRunIfMatches(ctx, sessionID, runID)
 	}
 	return run, nil
 }
@@ -268,7 +268,12 @@ func runInfoFromHash(values map[string]string) *RunInfo {
 		_ = json.Unmarshal([]byte(values["metadata"]), &metadata)
 	}
 
+	var pause *Interrupt
+	if raw := values["interrupt"]; raw != "" {
+		_ = json.Unmarshal([]byte(raw), &pause)
+	}
 	return &RunInfo{
+		Interrupt: pause,
 		SessionID: values["session_id"],
 		RunID:     values["run_id"],
 		Status:    RunStatus(values["status"]),
@@ -297,6 +302,10 @@ func (s *redisStore) appendEvent(ctx context.Context, ev RunEvent) (*RunEvent, e
 		return nil, fmt.Errorf("marshal event: %w", err)
 	}
 
+	var pauseID, pauseJSON string
+	if pause, ok := ev.Data.(Interrupt); ok && ev.Type == EventInterrupted {
+		pauseID, pauseJSON = pause.ID, string(data)
+	}
 	const script = `
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	return "__missing__"
@@ -306,6 +315,9 @@ if status == "completed" or status == "cancelled" or status == "failed" then
 	return "__terminal__"
 end
 local id = redis.call("XADD", KEYS[2], "*", "data", ARGV[1], "ts", ARGV[2])
+if ARGV[5] ~= "" then
+ redis.call("HSET",KEYS[1],"status","interrupted","pause_id",ARGV[5],"interrupt",ARGV[6],"updated_at",ARGV[2])
+end
 local ttl = tonumber(ARGV[3])
 if ttl and ttl > 0 then
 	redis.call("PEXPIRE", KEYS[1], ttl)
@@ -320,7 +332,7 @@ return id
 		runMetaKey(ev.SessionID, ev.RunID),
 		runEventsKey(ev.SessionID, ev.RunID),
 		currentRunKey(ev.SessionID),
-	}, string(body), ev.CreatedAt.UnixMilli(), s.ttlMilliseconds(), ev.RunID).Result()
+	}, string(body), ev.CreatedAt.UnixMilli(), s.ttlMilliseconds(), ev.RunID, pauseID, pauseJSON).Result()
 	if err != nil {
 		return nil, err
 	}
@@ -366,6 +378,7 @@ if current_status == "completed" or current_status == "cancelled" or current_sta
 end
 local id = redis.call("XADD", KEYS[2], "*", "data", ARGV[1], "ts", ARGV[2])
 redis.call("HSET", KEYS[1], "status", ARGV[3], "updated_at", ARGV[2], "error", ARGV[4])
+redis.call("HDEL",KEYS[1],"interrupt","pause_id","resume")
 if redis.call("GET", KEYS[3]) == ARGV[5] then
 	redis.call("DEL", KEYS[3])
 end

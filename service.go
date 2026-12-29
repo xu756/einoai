@@ -6,11 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
+	"slices"
 	"sync"
 	"time"
 
-	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/schema"
 	"github.com/redis/go-redis/v9"
 )
@@ -53,10 +52,13 @@ func (s *service) CreateRun(ctx context.Context, req CreateRunRequest) (*RunInfo
 	if req.SessionID == "" {
 		return nil, errors.New("sessionID is required")
 	}
-	if req.Agent == nil {
+	if req.Agent == nil && req.AgenticAgent == nil {
 		return nil, errors.New("agent is required")
 	}
 
+	if req.Agent != nil && req.AgenticAgent != nil {
+		return nil, errors.New("specify only one agent")
+	}
 	snapshotMessages, err := requestSnapshotMessages(req.Messages)
 	if err != nil {
 		return nil, err
@@ -95,14 +97,17 @@ func (s *service) CreateRun(ctx context.Context, req CreateRunRequest) (*RunInfo
 		}
 		return nil, err
 	}
-	if _, err := s.appendEvent(detachContext(ctx), run.SessionID, run.RunID, EventRunCreated, nil); err != nil {
+	model, _ := run.Metadata["model"].(string)
+	if _, err := s.appendEvent(detachContext(ctx), run.SessionID, run.RunID, EventRunCreated, RunCreatedData{Model: model}); err != nil {
 		_ = s.store.deleteRun(context.Background(), run.SessionID, run.RunID)
 		return nil, err
 	}
 
 	runCtx, cancel := s.newRunContext(ctx)
 	s.registerRunCancel(run.RunID, cancel)
-	go s.executeRun(runCtx, cancel, cloneRunInfo(run), snapshotMessages, req.Agent, req.OnCompleted, req.OnTerminated)
+	req.Messages = snapshotMessages
+	req.RunOptions = slices.Clone(req.RunOptions)
+	go s.executeRun(runCtx, cancel, cloneRunInfo(run), req)
 
 	return cloneRunInfo(run), nil
 }
@@ -142,211 +147,6 @@ func (s *service) GetRunByID(ctx context.Context, sessionID string, runID string
 		return nil, fmt.Errorf("%w: run %s for session %s", ErrRunNotFound, runID, sessionID)
 	}
 	return run, nil
-}
-
-func requestSnapshotMessages(messages []*schema.Message) ([]*schema.Message, error) {
-	if len(messages) == 0 {
-		return nil, errors.New("messages is required")
-	}
-	out := make([]*schema.Message, len(messages))
-	for i, msg := range messages {
-		if msg == nil {
-			return nil, fmt.Errorf("message %d is required", i)
-		}
-		out[i] = cloneMessage(msg)
-	}
-	return out, nil
-}
-
-func cloneMessage(message *schema.Message) *schema.Message {
-	if message == nil {
-		return nil
-	}
-	out := *message
-	out.Extra = cloneAnyMap(message.Extra)
-
-	if message.ResponseMeta != nil {
-		responseMeta := *message.ResponseMeta
-		if message.ResponseMeta.Usage != nil {
-			usage := *message.ResponseMeta.Usage
-			responseMeta.Usage = &usage
-		}
-		if message.ResponseMeta.LogProbs != nil {
-			logProbs := *message.ResponseMeta.LogProbs
-			logProbs.Content = append([]schema.LogProb(nil), message.ResponseMeta.LogProbs.Content...)
-			for i := range logProbs.Content {
-				logProbs.Content[i].Bytes = append([]int64(nil), message.ResponseMeta.LogProbs.Content[i].Bytes...)
-				logProbs.Content[i].TopLogProbs = append([]schema.TopLogProb(nil), message.ResponseMeta.LogProbs.Content[i].TopLogProbs...)
-				for j := range logProbs.Content[i].TopLogProbs {
-					logProbs.Content[i].TopLogProbs[j].Bytes = append([]int64(nil), message.ResponseMeta.LogProbs.Content[i].TopLogProbs[j].Bytes...)
-				}
-			}
-			responseMeta.LogProbs = &logProbs
-		}
-		out.ResponseMeta = &responseMeta
-	}
-
-	if message.ToolCalls != nil {
-		out.ToolCalls = append([]schema.ToolCall(nil), message.ToolCalls...)
-		for i := range out.ToolCalls {
-			if message.ToolCalls[i].Index != nil {
-				index := *message.ToolCalls[i].Index
-				out.ToolCalls[i].Index = &index
-			}
-			out.ToolCalls[i].Extra = cloneAnyMap(message.ToolCalls[i].Extra)
-		}
-	}
-	if message.MultiContent != nil {
-		out.MultiContent = cloneLegacyMultiContent(message.MultiContent)
-	}
-	if message.UserInputMultiContent != nil {
-		out.UserInputMultiContent = cloneInputMultiContent(message.UserInputMultiContent)
-	}
-	if message.AssistantGenMultiContent != nil {
-		out.AssistantGenMultiContent = cloneOutputMultiContent(message.AssistantGenMultiContent)
-	}
-	return &out
-}
-
-func cloneLegacyMultiContent(parts []schema.ChatMessagePart) []schema.ChatMessagePart {
-	out := append([]schema.ChatMessagePart(nil), parts...)
-	for i := range out {
-		if parts[i].ImageURL != nil {
-			value := *parts[i].ImageURL
-			value.Extra = cloneAnyMap(parts[i].ImageURL.Extra)
-			out[i].ImageURL = &value
-		}
-		if parts[i].AudioURL != nil {
-			value := *parts[i].AudioURL
-			value.Extra = cloneAnyMap(parts[i].AudioURL.Extra)
-			out[i].AudioURL = &value
-		}
-		if parts[i].VideoURL != nil {
-			value := *parts[i].VideoURL
-			value.Extra = cloneAnyMap(parts[i].VideoURL.Extra)
-			out[i].VideoURL = &value
-		}
-		if parts[i].FileURL != nil {
-			value := *parts[i].FileURL
-			value.Extra = cloneAnyMap(parts[i].FileURL.Extra)
-			out[i].FileURL = &value
-		}
-	}
-	return out
-}
-
-func cloneInputMultiContent(parts []schema.MessageInputPart) []schema.MessageInputPart {
-	out := append([]schema.MessageInputPart(nil), parts...)
-	for i := range out {
-		out[i].Extra = cloneAnyMap(parts[i].Extra)
-		if parts[i].Image != nil {
-			value := *parts[i].Image
-			value.MessagePartCommon = cloneMessagePartCommon(parts[i].Image.MessagePartCommon)
-			out[i].Image = &value
-		}
-		if parts[i].Audio != nil {
-			value := *parts[i].Audio
-			value.MessagePartCommon = cloneMessagePartCommon(parts[i].Audio.MessagePartCommon)
-			out[i].Audio = &value
-		}
-		if parts[i].Video != nil {
-			value := *parts[i].Video
-			value.MessagePartCommon = cloneMessagePartCommon(parts[i].Video.MessagePartCommon)
-			out[i].Video = &value
-		}
-		if parts[i].File != nil {
-			value := *parts[i].File
-			value.MessagePartCommon = cloneMessagePartCommon(parts[i].File.MessagePartCommon)
-			out[i].File = &value
-		}
-		if parts[i].ToolSearchResult != nil {
-			value := *parts[i].ToolSearchResult
-			out[i].ToolSearchResult = &value
-		}
-	}
-	return out
-}
-
-func cloneOutputMultiContent(parts []schema.MessageOutputPart) []schema.MessageOutputPart {
-	out := append([]schema.MessageOutputPart(nil), parts...)
-	for i := range out {
-		out[i].Extra = cloneAnyMap(parts[i].Extra)
-		if parts[i].Image != nil {
-			value := *parts[i].Image
-			value.MessagePartCommon = cloneMessagePartCommon(parts[i].Image.MessagePartCommon)
-			out[i].Image = &value
-		}
-		if parts[i].Audio != nil {
-			value := *parts[i].Audio
-			value.MessagePartCommon = cloneMessagePartCommon(parts[i].Audio.MessagePartCommon)
-			out[i].Audio = &value
-		}
-		if parts[i].Video != nil {
-			value := *parts[i].Video
-			value.MessagePartCommon = cloneMessagePartCommon(parts[i].Video.MessagePartCommon)
-			out[i].Video = &value
-		}
-		if parts[i].Reasoning != nil {
-			value := *parts[i].Reasoning
-			out[i].Reasoning = &value
-		}
-		if parts[i].StreamingMeta != nil {
-			value := *parts[i].StreamingMeta
-			out[i].StreamingMeta = &value
-		}
-	}
-	return out
-}
-
-func cloneMessagePartCommon(value schema.MessagePartCommon) schema.MessagePartCommon {
-	out := value
-	out.URL = cloneStringPointer(value.URL)
-	out.Base64Data = cloneStringPointer(value.Base64Data)
-	out.Extra = cloneAnyMap(value.Extra)
-	return out
-}
-
-func cloneStringPointer(value *string) *string {
-	if value == nil {
-		return nil
-	}
-	out := *value
-	return &out
-}
-
-func cloneRunInfo(run *RunInfo) *RunInfo {
-	if run == nil {
-		return nil
-	}
-	out := *run
-	out.Metadata = cloneAnyMap(run.Metadata)
-	return &out
-}
-
-func cloneAnyMap(src map[string]any) map[string]any {
-	if src == nil {
-		return nil
-	}
-	out := make(map[string]any, len(src))
-	for key, value := range src {
-		out[key] = cloneAnyValue(value)
-	}
-	return out
-}
-
-func cloneAnyValue(value any) any {
-	switch value := value.(type) {
-	case map[string]any:
-		return cloneAnyMap(value)
-	case []any:
-		out := make([]any, len(value))
-		for i := range value {
-			out[i] = cloneAnyValue(value[i])
-		}
-		return out
-	default:
-		return value
-	}
 }
 
 func (s *service) DeleteSession(ctx context.Context, sessionID string) error {
@@ -409,7 +209,7 @@ func (s *service) SubscribeEvents(ctx context.Context, req SubscribeRequest) (Ev
 	return newRedisEventStream(s.store, req.SessionID, req.RunID, req.AfterEventID), nil
 }
 
-func (s *service) executeRun(ctx context.Context, cancel context.CancelFunc, run *RunInfo, messages []*schema.Message, agent adk.Agent, onCompleted OnRunCompleted, onTerminated OnRunTerminated) {
+func (s *service) executeRun(ctx context.Context, cancel context.CancelFunc, run *RunInfo, req CreateRunRequest) {
 	defer cancel()
 	defer s.unregisterRunCancel(run.RunID)
 
@@ -433,49 +233,41 @@ func (s *service) executeRun(ctx context.Context, cancel context.CancelFunc, run
 	defer stopWatch()
 	go s.watchRunLifecycle(watchCtx, sessionID, runID, cancel)
 
-	runner := adk.NewRunner(ctx, adk.RunnerConfig{
-		Agent:           agent,
-		EnableStreaming: true,
-	})
-	iter := runner.Run(ctx, messages)
 	state := newRunEventBuilder(s, sessionID, runID)
-
-	if err := s.streamAgentEvents(ctx, iter, state); err != nil {
-		if errors.Is(err, errSessionDeleted) || errors.Is(err, errRunTerminal) || s.isRunDeleted(runID) {
+	err := state.runAgent(ctx, req)
+	if errors.Is(err, errSessionDeleted) || s.isRunDeleted(runID) {
+		return
+	}
+	if err == nil {
+		reason := state.pendingFinish
+		if reason == "" {
+			reason = "stop"
+		}
+		err = state.writeFinish(persistCtx, reason, state.stepUsage)
+	}
+	switch {
+	case errors.Is(err, errRunTerminal):
+		// Another instance may have cancelled the run while we were writing.
+		stored, getErr := s.store.getRun(persistCtx, sessionID, runID)
+		if getErr != nil || stored == nil || stored.Status != RunStatusCancelled {
 			return
 		}
-		if errors.Is(err, context.Canceled) {
-			s.finishCancelled(persistCtx, state, sessionID, runID)
-			run.Status = RunStatusCancelled
-			run.UpdatedAt = time.Now()
-			s.invokeRunHooks(persistCtx, onCompleted, onTerminated, newRunResult(run, messages, state))
-			return
-		}
+		state.collectPartial(persistCtx, "cancelled")
+		run = stored
+	case errors.Is(err, context.Canceled):
+		s.finishCancelled(persistCtx, state, sessionID, runID)
+		run.Status = RunStatusCancelled
+	case err != nil:
 		s.finishFailed(persistCtx, state, sessionID, runID, err)
-		run.Status = RunStatusFailed
-		run.Error = err.Error()
-		run.UpdatedAt = time.Now()
-		s.invokeRunHooks(persistCtx, onCompleted, onTerminated, newRunResult(run, messages, state))
-		return
-	}
-
-	if s.isRunDeleted(runID) {
-		return
-	}
-	if !state.finished {
-		if err := state.writeFinish(persistCtx, "stop", state.stepUsage); err != nil {
-			if !errors.Is(err, errSessionDeleted) && !errors.Is(err, errRunTerminal) {
-				s.finishFailed(persistCtx, state, sessionID, runID, err)
-			}
-			return
-		}
+		run.Status, run.Error = RunStatusFailed, err.Error()
+	default:
+		run.Status = RunStatusCompleted
 	}
 	if s.isRunDeleted(runID) {
 		return
 	}
-	run.Status = RunStatusCompleted
 	run.UpdatedAt = time.Now()
-	s.invokeRunHooks(persistCtx, onCompleted, onTerminated, newRunResult(run, messages, state))
+	s.invokeRunHooks(persistCtx, req.OnCompleted, req.OnTerminated, newRunResult(run, req.Messages, state))
 }
 
 func newRunResult(run *RunInfo, input []*schema.Message, state *runEventBuilder) *RunResult {
@@ -521,12 +313,16 @@ func shouldCancelWatchedRun(run *RunInfo) bool {
 	return run == nil || run.Status == RunStatusCancelled
 }
 
-func (s *service) finishCancelled(ctx context.Context, state *runEventBuilder, sessionID, runID string) {
+func (state *runEventBuilder) collectPartial(ctx context.Context, reason string) {
 	_ = state.closeOpenBlocks(ctx)
 	_ = state.commitAssistantMessage()
 	state.usage = addTokenUsage(state.usage, state.stepUsage)
 	state.stepUsage = nil
-	state.finishReason = "cancelled"
+	state.finishReason = reason
+}
+
+func (s *service) finishCancelled(ctx context.Context, state *runEventBuilder, sessionID, runID string) {
+	state.collectPartial(ctx, "cancelled")
 	_ = s.appendFinish(ctx, sessionID, runID, "cancelled", state.usage, cloneMessages(state.outputMessages))
 }
 
@@ -534,91 +330,9 @@ func (s *service) finishFailed(ctx context.Context, state *runEventBuilder, sess
 	if runErr == nil {
 		return
 	}
-	_ = state.closeOpenBlocks(ctx)
-	_ = state.commitAssistantMessage()
-	state.usage = addTokenUsage(state.usage, state.stepUsage)
-	state.stepUsage = nil
-	state.finishReason = "error"
+	state.collectPartial(ctx, "error")
 	_, _ = s.appendEvent(ctx, sessionID, runID, EventError, ErrorData{Message: runErr.Error()})
 	_ = s.appendTerminalFinish(ctx, sessionID, runID, "error", state.usage, cloneMessages(state.outputMessages), RunStatusFailed, runErr.Error())
-}
-
-func (s *service) invokeCompletionHook(ctx context.Context, sessionID, runID string, hook OnRunCompleted, result *RunResult) {
-	if hook == nil {
-		return
-	}
-	var hookErr error
-	func() {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				hookErr = fmt.Errorf("completion hook panic: %v", recovered)
-			}
-		}()
-		hookErr = hook(ctx, result)
-	}()
-	if hookErr != nil && s.completionErrorHook != nil {
-		s.completionErrorHook(ctx, sessionID, runID, hookErr)
-	}
-}
-
-func (s *service) invokeRunHooks(ctx context.Context, onCompleted OnRunCompleted, onTerminated OnRunTerminated, result *RunResult) {
-	if result == nil || result.Run == nil {
-		return
-	}
-	sessionID, runID := result.Run.SessionID, result.Run.RunID
-	if onTerminated != nil {
-		s.invokeCompletionHook(ctx, sessionID, runID, OnRunCompleted(onTerminated), result)
-	}
-	if result.Run.Status == RunStatusCompleted {
-		s.invokeCompletionHook(ctx, sessionID, runID, onCompleted, result)
-	}
-}
-
-func (s *service) streamAgentEvents(ctx context.Context, iter *adk.AsyncIterator[*adk.AgentEvent], state *runEventBuilder) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		event, ok := iter.Next()
-		if !ok {
-			return nil
-		}
-		if event == nil {
-			continue
-		}
-		if event.Err != nil {
-			return event.Err
-		}
-		if event.Output == nil || event.Output.MessageOutput == nil {
-			continue
-		}
-		mv := event.Output.MessageOutput
-		if mv.IsStreaming && mv.MessageStream != nil {
-			for {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				msg, err := mv.MessageStream.Recv()
-				if err != nil {
-					if err == io.EOF {
-						break
-					}
-					return err
-				}
-				if msg != nil {
-					if err := state.writeMessage(ctx, msg); err != nil {
-						return err
-					}
-				}
-			}
-			continue
-		}
-		if mv.Message != nil {
-			if err := state.writeMessage(ctx, mv.Message); err != nil {
-				return err
-			}
-		}
-	}
 }
 
 func (s *service) appendEvent(ctx context.Context, sessionID, runID string, typ EventType, data any) (*RunEvent, error) {
@@ -648,7 +362,7 @@ func (s *service) appendFinish(ctx context.Context, sessionID, runID string, rea
 			Output:       output,
 		},
 	}
-	if reason == "tool_calls" || reason == "tool-calls" {
+	if IsToolStep(reason) {
 		_, err := s.appendEvent(ctx, sessionID, runID, event.Type, event.Data)
 		return err
 	}
@@ -690,25 +404,6 @@ func detachContext(ctx context.Context) context.Context {
 		return context.Background()
 	}
 	return context.WithoutCancel(ctx)
-}
-
-func cloneMessages(messages []*schema.Message) []*schema.Message {
-	if messages == nil {
-		return nil
-	}
-	out := make([]*schema.Message, len(messages))
-	for i := range messages {
-		out[i] = cloneMessage(messages[i])
-	}
-	return out
-}
-
-func cloneTokenUsage(usage *schema.TokenUsage) *schema.TokenUsage {
-	if usage == nil {
-		return nil
-	}
-	out := *usage
-	return &out
 }
 
 func (s *service) sessionLock(sessionID string) *sync.Mutex {

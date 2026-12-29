@@ -100,7 +100,7 @@ func toSchemaRole(role string) schema.RoleType {
 	switch role {
 	case "assistant":
 		return schema.Assistant
-	case "system":
+	case "system", "developer":
 		return schema.System
 	case "tool":
 		return schema.Tool

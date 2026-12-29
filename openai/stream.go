@@ -3,7 +3,6 @@ package openai
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xu756/einoai"
+	"github.com/xu756/einoai/internal/sse"
 
 	"github.com/cloudwego/eino/schema"
 )
@@ -57,7 +57,7 @@ type streamState struct {
 	created      int64
 	modelName    string
 	includeUsage bool
-	runErr       error
+	failed       bool
 }
 
 // FlushFunc flushes buffered stream data to the client.
@@ -70,10 +70,7 @@ type chatCompletionStreamWriter struct {
 
 // SetChatCompletionStreamHeaders sets OpenAI-compatible SSE headers.
 func SetChatCompletionStreamHeaders(header http.Header) {
-	header.Set("Content-Type", "text/event-stream; charset=utf-8")
-	header.Set("Cache-Control", "no-cache, no-transform")
-	header.Set("Connection", "keep-alive")
-	header.Set("X-Accel-Buffering", "no")
+	sse.Headers(header)
 }
 
 // WriteChatCompletionStreamErrorTo writes an OpenAI-compatible SSE error and
@@ -91,49 +88,22 @@ func WriteChatCompletionStreamErrorTo(writer io.Writer, flush FlushFunc, err err
 func WriteChatCompletionStreamTo(ctx context.Context, writer io.Writer, flush FlushFunc, req ChatCompletionsRequest, stream einoai.EventStream) (*einoai.StreamResult, error) {
 	out := chatCompletionStreamWriter{writer: writer, flush: flush}
 	state := newStreamState(req)
-	result := &einoai.StreamResult{}
-	if err := out.writeChunk(state.chunk([]choice{{Index: 0, Delta: delta{Role: "assistant"}, FinishReason: nil}}, nil)); err != nil {
-		return nil, err
-	}
-
-	for {
-		ev, err := stream.Next(ctx)
-		if err == io.EOF {
-			if writeErr := out.writeDone(); writeErr != nil {
-				return result, writeErr
+	started := false
+	return sse.Forward(ctx, stream, func(ev *einoai.RunEvent) (bool, error) {
+		if !started {
+			if ev.RunID != "" {
+				state.completionID = "chatcmpl-" + ev.RunID
 			}
-			return result, state.runErr
-		}
-		if errors.Is(err, context.Canceled) {
-			return result, nil
-		}
-		if err != nil {
-			_ = out.writeStreamError(err)
-			return result, err
-		}
-		if ev == nil {
-			continue
-		}
-		if ev.Type == einoai.EventFinish {
-			if data, ok := einoai.DecodeEventData[einoai.FinishData](ev); ok && data.FinishReason != "tool_calls" && data.FinishReason != "tool-calls" {
-				if data.Output != nil {
-					result.Output = data.Output
-				}
-				result.Usage = data.Usage
-				result.FinishReason = data.FinishReason
+			if !ev.CreatedAt.IsZero() {
+				state.created = ev.CreatedAt.Unix()
 			}
-		}
-		done, err := writeEvent(out, state, ev)
-		if err != nil {
-			return result, err
-		}
-		if done {
-			if writeErr := out.writeDone(); writeErr != nil {
-				return result, writeErr
+			if err := out.writeChunk(state.chunk([]choice{{Index: 0, Delta: delta{Role: "assistant"}}}, nil)); err != nil {
+				return false, err
 			}
-			return result, state.runErr
+			started = true
 		}
-	}
+		return writeEvent(out, state, ev)
+	}, out.writeDone, out.writeStreamError)
 }
 
 func newStreamState(req ChatCompletionsRequest) *streamState {
@@ -200,14 +170,14 @@ func (c chatCompletionChunk) MarshalJSON() ([]byte, error) {
 }
 
 // CollectChatCompletion aggregates the protocol-level final response while also
-// returning the complete Eino output messages. HTTP handlers do not use this to
-// switch response modes; completions are always streamed.
+// returning the complete Eino output messages. Intermediate tool steps stay internal.
 func CollectChatCompletion(ctx context.Context, req ChatCompletionsRequest, stream einoai.EventStream) (map[string]any, []*schema.Message, error) {
 	var output []*schema.Message
 	var content strings.Builder
 	var finalUsage *usage
 	var streamErr error
 	finishReason := "stop"
+collect:
 	for {
 		ev, err := stream.Next(ctx)
 		if err == io.EOF {
@@ -229,7 +199,7 @@ func CollectChatCompletion(ctx context.Context, req ChatCompletionsRequest, stre
 			// leaking provider-specific fields into the OpenAI wire response.
 		case einoai.EventFinish:
 			data, _ := einoai.DecodeEventData[einoai.FinishData](ev)
-			if data.FinishReason == "tool_calls" || data.FinishReason == "tool-calls" {
+			if einoai.IsToolStep(data.FinishReason) {
 				continue
 			}
 			if data.FinishReason != "" {
@@ -241,6 +211,7 @@ func CollectChatCompletion(ctx context.Context, req ChatCompletionsRequest, stre
 			if data.Output != nil {
 				output = data.Output
 			}
+			break collect
 		case einoai.EventError:
 			data, _ := einoai.DecodeEventData[einoai.ErrorData](ev)
 			streamErr = fmt.Errorf("%s", data.Message)
@@ -299,7 +270,7 @@ func writeEvent(w chatCompletionStreamWriter, state *streamState, ev *einoai.Run
 		// following internal finish event only exists so we can collect the exact
 		// Eino output messages; do not leak the internal "error" reason as an
 		// invalid ChatCompletion finish_reason.
-		if state.runErr != nil {
+		if state.failed {
 			return true, nil
 		}
 		if state.includeUsage {
@@ -316,7 +287,7 @@ func writeEvent(w chatCompletionStreamWriter, state *streamState, ev *einoai.Run
 		if err := w.writeErrorData(data.Message); err != nil {
 			return false, err
 		}
-		state.runErr = errors.New(data.Message)
+		state.failed = true
 		return false, nil
 	default:
 		return false, nil
@@ -367,33 +338,13 @@ func convertUsage(u *schema.TokenUsage) *usage {
 }
 
 func (w chatCompletionStreamWriter) writeChunk(chunk chatCompletionChunk) error {
-	b, err := json.Marshal(chunk)
-	if err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(w.writer, "data: %s\n\n", b); err != nil {
-		return err
-	}
-	w.flushNow()
-	return nil
+	return sse.Write(w.writer, w.flush, "", chunk)
 }
-
 func (w chatCompletionStreamWriter) writeDone() error {
-	if _, err := fmt.Fprint(w.writer, "data: [DONE]\n\n"); err != nil {
-		return err
-	}
-	w.flushNow()
-	return nil
+	return sse.Write(w.writer, w.flush, "", nil)
 }
-
 func (w chatCompletionStreamWriter) writeErrorData(message string) error {
-	errObj := map[string]any{"error": map[string]any{"message": message, "type": "server_error"}}
-	b, _ := json.Marshal(errObj)
-	if _, err := fmt.Fprintf(w.writer, "data: %s\n\n", b); err != nil {
-		return err
-	}
-	w.flushNow()
-	return nil
+	return sse.Write(w.writer, w.flush, "", map[string]any{"error": map[string]any{"message": message, "type": "server_error"}})
 }
 
 func (w chatCompletionStreamWriter) writeStreamError(err error) error {
@@ -404,10 +355,4 @@ func (w chatCompletionStreamWriter) writeStreamError(err error) error {
 		return writeErr
 	}
 	return w.writeDone()
-}
-
-func (w chatCompletionStreamWriter) flushNow() {
-	if w.flush != nil {
-		w.flush()
-	}
 }

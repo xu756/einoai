@@ -115,6 +115,9 @@ func TestRunEventBuilderPreservesUsageOnCommittedAssistantMessage(t *testing.T) 
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := builder.writeFinish(ctx, builder.pendingFinish, builder.stepUsage); err != nil {
+		t.Fatal(err)
+	}
 	messages := builder.outputMessages
 	if len(messages) != 1 {
 		t.Fatalf("expected committed assistant message, got %#v", messages)
@@ -162,6 +165,9 @@ func TestRunEventBuilderAccumulatesUsageAcrossModelSteps(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
+		if err := builder.writeFinish(ctx, builder.pendingFinish, builder.stepUsage); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if builder.usage == nil || builder.usage.PromptTokens != 8 || builder.usage.CompletionTokens != 5 || builder.usage.TotalTokens != 13 {
 		t.Fatalf("usage was not accumulated: %#v", builder.usage)
@@ -183,6 +189,9 @@ func TestRunEventBuilderFallbackFinishDoesNotDoubleCompletedStepUsage(t *testing
 		FinishReason: "tool_calls",
 		Usage:        &schema.TokenUsage{PromptTokens: 3, CompletionTokens: 2, TotalTokens: 5},
 	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.endMessage(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := builder.writeFinish(ctx, "stop", builder.usage); err != nil {

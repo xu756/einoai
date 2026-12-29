@@ -3,13 +3,11 @@ package aisdk
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
 	"net/http"
-	"os"
 
 	"github.com/xu756/einoai"
+	"github.com/xu756/einoai/internal/sse"
 )
 
 type toolState struct {
@@ -26,7 +24,7 @@ type streamState struct {
 	pendingStepFinish bool
 	toolCalls         map[string]*toolState
 	toolOrder         []string
-	runErr            error
+	model             string
 }
 
 // FlushFunc flushes buffered stream data to the client.
@@ -39,10 +37,7 @@ type eventStreamWriter struct {
 
 // SetEventStreamHeaders sets AI SDK UI Message Stream headers on an HTTP header map.
 func SetEventStreamHeaders(header http.Header) {
-	header.Set("Content-Type", "text/event-stream; charset=utf-8")
-	header.Set("Cache-Control", "no-cache, no-transform")
-	header.Set("Connection", "keep-alive")
-	header.Set("X-Accel-Buffering", "no")
+	sse.Headers(header)
 	header.Set("x-vercel-ai-ui-message-stream", "v1")
 }
 
@@ -61,59 +56,27 @@ func WriteEventStreamErrorTo(writer io.Writer, flush FlushFunc, err error) error
 func WriteEventStreamTo(ctx context.Context, writer io.Writer, flush FlushFunc, stream einoai.EventStream) (*einoai.StreamResult, error) {
 	out := eventStreamWriter{writer: writer, flush: flush}
 	state := newStreamState()
-	result := &einoai.StreamResult{}
-
-	for {
-		ev, err := stream.Next(ctx)
-		if err == io.EOF {
-			if writeErr := out.writeDone(); writeErr != nil {
-				return result, writeErr
-			}
-			return result, state.runErr
-		}
-		if errors.Is(err, context.Canceled) {
-			return result, nil
-		}
-		if err != nil {
-			_ = out.writeStreamError(err)
-			return result, err
-		}
-		if ev == nil {
-			continue
-		}
-		if ev.Type == einoai.EventFinish {
-			if data, ok := einoai.DecodeEventData[einoai.FinishData](ev); ok && data.FinishReason != "tool_calls" && data.FinishReason != "tool-calls" {
-				if data.Output != nil {
-					result.Output = data.Output
-				}
-				result.Usage = data.Usage
-				result.FinishReason = data.FinishReason
-			}
-		}
+	return sse.Forward(ctx, stream, func(ev *einoai.RunEvent) (bool, error) {
 		if !state.started {
 			if err := out.writePart(ev.ID, map[string]any{"type": "start", "messageId": "msg_" + ev.RunID}); err != nil {
-				return result, err
+				return false, err
 			}
 			if err := out.writePart(ev.ID, map[string]any{"type": "start-step"}); err != nil {
-				return result, err
+				return false, err
 			}
 			state.started = true
 		}
-		done, err := writeEvent(out, state, ev)
-		if err != nil {
-			return result, err
-		}
-		if done {
-			if writeErr := out.writeDone(); writeErr != nil {
-				return result, writeErr
-			}
-			return result, state.runErr
-		}
-	}
+
+		return writeEvent(out, state, ev)
+	}, out.writeDone, out.writeStreamError)
 }
 
 func writeEvent(w eventStreamWriter, state *streamState, ev *einoai.RunEvent) (bool, error) {
 	switch ev.Type {
+	case einoai.EventRunCreated:
+		data, _ := einoai.DecodeEventData[einoai.RunCreatedData](ev)
+		state.model = data.Model
+		return false, nil
 	case einoai.EventTextStart:
 		data, _ := einoai.DecodeEventData[einoai.TextData](ev)
 		return false, w.writePart(ev.ID, map[string]any{"type": "text-start", "id": data.ID})
@@ -150,16 +113,17 @@ func writeEvent(w eventStreamWriter, state *streamState, ev *einoai.RunEvent) (b
 			beginNextStep(state)
 		}
 		return false, nil
+	case einoai.EventInterrupted:
+		return false, w.writePart(ev.ID, map[string]any{"type": "data-interrupt", "data": ev.Data})
 	case einoai.EventError:
 		data, _ := einoai.DecodeEventData[einoai.ErrorData](ev)
-		state.runErr = errors.New(data.Message)
 		return false, w.writePart(ev.ID, map[string]any{"type": "error", "errorText": data.Message})
 	case einoai.EventFinish:
 		data, _ := einoai.DecodeEventData[einoai.FinishData](ev)
 		if data.FinishReason == "cancelled" || data.FinishReason == "canceled" {
 			return true, w.writePart(ev.ID, map[string]any{"type": "abort", "reason": "cancelled"})
 		}
-		if data.FinishReason == "tool_calls" || data.FinishReason == "tool-calls" {
+		if einoai.IsToolStep(data.FinishReason) {
 			if err := writePendingToolsAvailable(w, state, ev.ID); err != nil {
 				return false, err
 			}
@@ -171,7 +135,7 @@ func writeEvent(w eventStreamWriter, state *streamState, ev *einoai.RunEvent) (b
 		if err := w.writePart(ev.ID, createFinishStepEvent()); err != nil {
 			return false, err
 		}
-		if err := w.writePart(ev.ID, createMessageMetadataEvent()); err != nil {
+		if err := w.writePart(ev.ID, createMessageMetadataEvent(state.model)); err != nil {
 			return false, err
 		}
 		if err := w.writePart(ev.ID, createFinishEvent(data)); err != nil {
@@ -307,9 +271,9 @@ func createFinishStepEvent() map[string]any {
 	return map[string]any{"type": "finish-step"}
 }
 
-func createMessageMetadataEvent() map[string]any {
+func createMessageMetadataEvent(modelID string) map[string]any {
 	metadata := map[string]any{}
-	if modelID := os.Getenv("MODEL_NAME"); modelID != "" {
+	if modelID != "" {
 		metadata["modelId"] = modelID
 	}
 	return map[string]any{
@@ -339,31 +303,11 @@ func normalizeFinishReason(reason string) string {
 	}
 }
 
-func (w eventStreamWriter) writePart(id string, part map[string]any) error {
-	b, err := json.Marshal(part)
-	if err != nil {
-		return err
-	}
-	_ = id // Internal Redis event IDs are not part of the AI SDK UI Message Stream wire format.
-	if _, err := fmt.Fprintf(w.writer, "data: %s\n\n", b); err != nil {
-		return err
-	}
-	w.flushNow()
-	return nil
+func (w eventStreamWriter) writePart(_ string, part map[string]any) error {
+	return sse.Write(w.writer, w.flush, "", part)
 }
-
 func (w eventStreamWriter) writeDone() error {
-	if _, err := fmt.Fprint(w.writer, "data: [DONE]\n\n"); err != nil {
-		return err
-	}
-	w.flushNow()
-	return nil
-}
-
-func (w eventStreamWriter) flushNow() {
-	if w.flush != nil {
-		w.flush()
-	}
+	return sse.Write(w.writer, w.flush, "", nil)
 }
 
 func parseMaybeJSON(s string) any {

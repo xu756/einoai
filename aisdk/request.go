@@ -8,6 +8,7 @@ import (
 
 // CreateRunRequest is the AI SDK / assistant-ui request body.
 type CreateRunRequest struct {
+	ID       string         `json:"id,omitempty"`
 	Messages []Message      `json:"messages"`
 	Model    string         `json:"model,omitempty"`
 	Params   map[string]any `json:"params,omitempty"`

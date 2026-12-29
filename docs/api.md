@@ -1,119 +1,82 @@
 # HTTP API
 
-`cmd/server` 是示例服务，核心包不强制使用 Gin。以下接口展示当前 run/event 边界：einoai 不保存 session history，业务应用必须从自己的 history repository 读取和保存消息。
+`cmd/server` 使用 `/api` 前缀。三种协议只在创建时选择，后续操作使用响应头 `Location` 中的路径。`GET /ping` 是示例服务的健康检查。
 
-## 存储与生命周期
+## 发起请求
 
-- Redis 保存 run metadata、current run 指针和 per-run event stream。
-- `CreateRun` 接收本次请求的完整 `messages` 快照，并复制消息后再写内部 ID，不修改调用方对象。
-- 同一 session 只能有一个非终态 run；创建占位由 Redis 原子保证。
-- 默认 run timeout 为 10 分钟，可通过 `WithRunTimeout` 配置。
-- 正常完成后，`CreateRunRequest.OnCompleted` 收到 `RunResult.Messages`。
-- 取消、异常和删除不会触发完成 hook。
-- hook 错误不会改变已完成 run 的状态；通过 `WithCompletionErrorHandler` 观察。
-- `DeleteSession` 只删除 einoai 的 run artifacts，并在必要时中断活动 run，不删除业务 history。
+```sh
+base=http://localhost:8080/api
 
-## AI SDK
+curl -iN "$base/usechat/completions" -H 'Content-Type: application/json' \
+  -d '{"id":"demo","messages":[{"role":"user","parts":[{"type":"text","text":"你好"}]}]}'
 
-基础路径：`/api/usechat`
+curl -iN "$base/v1/chat/completions" -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"你好"}],"stream":true,"stream_options":{"include_usage":true}}'
 
-### `POST /completions`
-
-直接创建并订阅一个 UI Message Stream。请求使用 AI SDK `messages` 数组，响应为 UI Message Stream v1。
-
-### `POST /sessions/:sessionId`
-
-创建异步 run，返回：
-
-```json
-{
-  "sessionId": "session_1",
-  "run_id": "run_1",
-  "status": "queued"
-}
+curl -i "$base/v1/responses" -H 'Content-Type: application/json' \
+  -d '{"instructions":"回答尽量简短","input":"你好"}'
 ```
 
-### `GET /sessions/:sessionId`
+| 入口 | 同步默认值 | 流式结束方式 |
+| --- | --- | --- |
+| `POST /api/usechat/completions` | UI Message Stream v1 | finish、abort 或 error，随后 `[DONE]` |
+| `POST /api/v1/chat/completions` | Chat Completion JSON | `stream:true` 返回 SSE，最后是 `[DONE]` |
+| `POST /api/v1/responses` | Response JSON | `stream:true` 返回具名 SSE 事件，以终态对象结束 |
 
-返回当前非终态 run，不返回 history：
+会话 ID 按 `X-Session-ID`、查询参数 `sessionId`、AI SDK 顶层 `id` 的优先级选择。均未提供时生成独立的临时 ID。每次请求应携带完整输入历史。复用会话 ID 可以互斥和查询当前运行，不会自动补充历史。
 
-```json
-{
-  "run": {
-    "session_id": "session_1",
-    "run_id": "run_1",
-    "status": "running"
-  }
-}
+创建成功会设置 `X-Session-ID`、`X-Run-ID` 和 `Location`。跨域应用需要在自己的 CORS 中间件中暴露这三个响应头。`Location` 是相对于站点根目录的路径，包含服务配置的前缀。Responses 的 `resp_…` 是协议对象 ID，管理接口使用 `Location` 中的 run ID。
+
+## 异步运行和重连
+
+在任一创建入口加 `?async=true`，请求体格式不变。返回 `202` 和 `{"run":{"session_id":"demo","run_id":"…","status":"queued",…}}`。不要重复提交创建请求来重连。
+
+```sh
+origin=http://localhost:8080
+headers=$(mktemp)
+curl -sS -D "$headers" "$origin/api/v1/responses?async=true" \
+  -H 'Content-Type: application/json' -H 'X-Session-ID: demo' \
+  -d '{"input":"写三行诗"}'
+location=$(awk 'tolower($1)=="location:" {print $2}' "$headers" | tr -d '\r')
+rm "$headers"
+
+curl "$origin$location"
+curl -N "$origin$location?stream=true"
+# 假设最后完整接收的帧是 id: 3
+curl -N -H 'Last-Event-ID: 3' "$origin$location"
 ```
 
-run 进入终态后该接口返回空 run；应用自己的 history endpoint 应直接查询业务 repository。
+- `GET {Location}` 默认返回 `{"run":…}`，包含运行状态和协议设置。`GET /api/sessions/{session}` 返回当前活动 run，没有时返回 `{"run":null}`。
+- `?stream=true` 或 `Accept: text/event-stream` 让 GET 从头重放并跟随实时事件。带 `Last-Event-ID` 或 `?starting_after=3` 时自动进入流模式，返回指定帧之后的内容。请求头优先。
+- SSE 帧编号从 0 开始。Responses 的 `sequence_number` 与帧号一致。使用支持 SSE 字段的解析器，只在接收完整帧后推进游标。Chat 和 UI 的 `[DONE]` 也占一帧。
+- 服务分批重读 Redis 事件，重建协议状态后跳过已发帧。重连不调用模型或工具，但读取成本随已有事件数增加。Go 接口 `SubscribeRequest.AfterEventID` 使用 Redis Stream ID，两套游标不可混用。
+- `DELETE {Location}` 取消指定 run。`DELETE /api/sessions/{session}` 删除该会话的运行数据。两者成功返回 `202 {"ok":true}`。取消后的 run 为终态，仍可重放，不能继续执行。
 
-### `GET /sessions/:sessionId/runs/:run_id`
+## Eino 中断与恢复
 
-按 run id 查询持久化 metadata，可读取 `completed`、`cancelled`、`failed` 等终态。该方法属于 `RunLookupService` 扩展接口；原 `Service` 方法集保持兼容。run 不存在时返回可由 `errors.Is(err, einoai.ErrRunNotFound)` 识别的错误。
+连接断开时无需调用恢复接口。仅当 Agent 调用 `adk.Interrupt`、`adk.StatefulInterrupt` 或工具调用 `tool.Interrupt` 等明确暂停时，才需要提交答案。示例可开启 `ENABLE_CONFIRM_TOOL=true`。需要人工确认时，推荐使用异步创建或流式模式，避免同步 JSON 请求一直等待。
 
-### `POST /sessions/:sessionId/runs/:run_id`
+1. 用 `GET {Location}` 查询。等待中的 `run.status` 为 `interrupted`。AI SDK 也会收到 `data-interrupt` 自定义数据帧，两个 OpenAI 协议用共享状态接口查询。
+2. 读取 `run.interrupt.id` 和 `run.interrupt.targets`。后者的键是 Eino 返回的目标 ID，值是该目标公开的提示信息。
+3. 向同一地址 POST 答案。下面的 ID 需要替换成实际值。`targets` 值按 JSON 解码，示例确认工具需要布尔值。自定义工具可用 `tool.GetResumeContext[bool]` 等读取。空 targets 使用 Eino 的隐式恢复语义。
+4. 继续读取原有 SSE，或带帧号重连。恢复请求本身仅返回 `202 {"ok":true}`。如果 Agent 再次暂停，使用新的中断 ID。
 
-订阅指定 run 的 UI Message Stream。事件包括 text、reasoning、tool call、tool result、finish 和 usage。核心 `SubscribeEvents` 支持 `AfterEventID` 作为内部事件游标。
-
-### `POST /sessions/:sessionId/runs/:run_id/cancel`
-
-取消指定 run。响应为 `{ "ok": true }`；取消不会调用 `OnCompleted`。
-
-### `DELETE /sessions/:sessionId`
-
-删除该 session 的 run metadata、current pointer 和 events；活动 run 会先中断。业务 history 不受影响。
-
-## OpenAI-compatible
-
-基础路径：`/api/v1`
-
-### `POST /chat/completions`
-
-请求使用标准 OpenAI Chat Completions `messages`。`stream=true` 返回 OpenAI-compatible SSE；`stream=false` 返回最终 completion。`X-Session-ID` header 或 `sessionId` query 可指定 session。
-
-### `POST /sessions/:sessionId`
-
-创建异步 run，返回同样的 run metadata；history 不由该接口返回。
-
-### `GET /sessions/:sessionId`
-
-返回当前非终态 run；run 完成后返回空 run。
-
-### `GET /sessions/:sessionId/runs/:run_id`
-
-按 run id 查询持久化 metadata，因此可以读取终态状态。
-
-### `POST /sessions/:sessionId/runs/:run_id`
-
-订阅指定 run 的 OpenAI-compatible stream。`include_usage=true` query 会请求最终 usage chunk。核心 `SubscribeEvents` 支持 `AfterEventID`；示例 HTTP handler 尚未直接映射 `Last-Event-ID`。
-
-### `POST /sessions/:sessionId/runs/:run_id/cancel`
-
-取消指定 run。
-
-### `DELETE /sessions/:sessionId`
-
-删除 einoai run artifacts，不删除业务 history。
-
-## 应用集成
-
-```go
-run, err := svc.CreateRun(ctx, einoai.CreateRunRequest{
-    SessionID: sessionID,
-    Messages:  messages,
-    Agent:     agent,
-    OnCompleted: func(ctx context.Context, result *einoai.RunResult) error {
-        return historyRepo.Replace(ctx, result.Run.SessionID, result.Messages)
-    },
-})
+```sh
+curl -X POST "$origin$location" -H 'Content-Type: application/json' \
+  -d '{"interrupt_id":"本次暂停的ID","targets":{"Eino目标ID":true}}'
 ```
 
-生产应用应在 repository 层增加幂等键（通常使用 `run_id`）和自己的超时、重试或 outbox 策略。einoai 的完成 hook 是进程内回调，进程崩溃后不会自动重试。
+同一次暂停只能接受一次答案。确认可提交到共享 Redis 的任一实例，执行仍由原 worker 完成。执行进程退出后无法从内存检查点重启。超时、显式取消和断线续读都不会创建新的 run。
 
-## 请求错误
+## 错误与数据边界
 
-- 缺少 `messages`、`sessionId`、`run_id` 或 agent 参数会返回 4xx/5xx 错误。
-- malformed protocol parts 会在请求转换阶段拒绝。
-- 流开始后发生错误时，错误通过对应协议的 stream error 形式发送。
+| 状态 | 含义 |
+| --- | --- |
+| 400 | 请求不合法、未知中断目标、无效游标或不支持的 Responses 字段 |
+| 404 | 指定的 run 不存在或已经过期 |
+| 409 | 会话已有活动 run，或提交了过期、重复的中断答案 |
+| 500 | 流建立之前的服务错误或同步生成失败 |
+
+开始输出流之前，错误使用 `{"error":{"type":"…","message":"…"}}`。流开始后按协议输出错误。模型侧失败对应 Responses 的 `response.failed`，长度或内容过滤对应 `response.incomplete`。本地取消也用 `response.incomplete` 收尾，对象状态为 `cancelled`。断开客户端只关闭本次订阅。
+
+Redis 保存临时事件和运行状态，其中可能含敏感输出、工具数据、暂停提示和业务 metadata。应用负责保护访问权限，避免把密钥放进 metadata。没有历史查询路由。

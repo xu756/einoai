@@ -2,8 +2,10 @@ package einoai
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/cloudwego/eino/schema"
 )
@@ -17,14 +19,14 @@ type runEventBuilder struct {
 	textStarted      bool
 	reasoningID      string
 	reasoningStarted bool
-	think            thinkSplitter
-	finished         bool
-	finishReason     string
-	usage            *schema.TokenUsage
-	stepUsage        *schema.TokenUsage
-	toolCalls        map[int]*toolCallState
-	assistantChunks  []*schema.Message
-	outputMessages   []*schema.Message
+	pendingFinish    string
+
+	finishReason    string
+	usage           *schema.TokenUsage
+	stepUsage       *schema.TokenUsage
+	toolCalls       map[int]*toolCallState
+	assistantChunks []*schema.Message
+	outputMessages  []*schema.Message
 }
 
 type toolCallState struct {
@@ -54,7 +56,7 @@ func (b *runEventBuilder) advanceStep() {
 	b.stepIndex++
 	b.textStarted = false
 	b.reasoningStarted = false
-	b.think = thinkSplitter{}
+	b.pendingFinish = ""
 	b.toolCalls = make(map[int]*toolCallState)
 	b.assistantChunks = nil
 	b.stepUsage = nil
@@ -74,8 +76,22 @@ func (b *runEventBuilder) writeMessage(ctx context.Context, msg *schema.Message)
 		}
 	}
 	if msg.Content != "" && msg.Role != schema.Tool {
-		if err := b.writeContent(ctx, msg.Content); err != nil {
+		if err := b.writeText(ctx, msg.Content); err != nil {
 			return err
+		}
+	}
+	// Some providers only populate structured output blocks. Do not emit a
+	// second copy when the corresponding top-level field is also present.
+	for _, part := range msg.AssistantGenMultiContent {
+		switch {
+		case part.Type == schema.ChatMessagePartTypeText && msg.Content == "":
+			if err := b.writeText(ctx, part.Text); err != nil {
+				return err
+			}
+		case part.Reasoning != nil && msg.ReasoningContent == "":
+			if err := b.writeReasoning(ctx, part.Reasoning.Text); err != nil {
+				return err
+			}
 		}
 	}
 	if len(msg.ToolCalls) > 0 {
@@ -101,8 +117,17 @@ func (b *runEventBuilder) writeMessage(ctx context.Context, msg *schema.Message)
 			b.stepUsage = cloneTokenUsage(msg.ResponseMeta.Usage)
 		}
 		if msg.ResponseMeta.FinishReason != "" {
-			return b.writeFinish(ctx, msg.ResponseMeta.FinishReason, b.stepUsage)
+			b.pendingFinish = msg.ResponseMeta.FinishReason
 		}
+	}
+	return nil
+}
+
+// Finish reasons can arrive before the usage-only tail of a model stream.
+// Commit tool steps at the message boundary and the final step at iterator EOF.
+func (b *runEventBuilder) endMessage(ctx context.Context) error {
+	if len(b.toolCalls) > 0 || IsToolStep(b.pendingFinish) {
+		return b.writeFinish(ctx, "tool_calls", b.stepUsage)
 	}
 	return nil
 }
@@ -115,21 +140,6 @@ func shouldCollectAssistantChunk(msg *schema.Message) bool {
 		msg.ReasoningContent != "" ||
 		len(msg.ToolCalls) > 0 ||
 		len(msg.AssistantGenMultiContent) > 0
-}
-
-func (b *runEventBuilder) writeContent(ctx context.Context, content string) error {
-	for _, part := range b.think.feed(content) {
-		if part.reasoning {
-			if err := b.writeReasoning(ctx, part.text); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := b.writeText(ctx, part.text); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (b *runEventBuilder) writeText(ctx context.Context, delta string) error {
@@ -163,15 +173,6 @@ func (b *runEventBuilder) writeReasoning(ctx context.Context, delta string) erro
 func (b *runEventBuilder) closeOpenBlocks(ctx context.Context) error {
 	if err := b.flushToolCalls(ctx); err != nil {
 		return err
-	}
-	for _, part := range b.think.flush() {
-		if part.reasoning {
-			if err := b.writeReasoning(ctx, part.text); err != nil {
-				return err
-			}
-		} else if err := b.writeText(ctx, part.text); err != nil {
-			return err
-		}
 	}
 	if b.reasoningStarted {
 		if _, err := b.service.appendEvent(ctx, b.sessionID, b.runID, EventReasoningEnd, ReasoningData{ID: b.reasoningID}); err != nil {
@@ -207,6 +208,9 @@ func (b *runEventBuilder) writeToolCall(ctx context.Context, position int, tc sc
 	if tc.Function.Arguments != "" {
 		st.pendingArguments += tc.Function.Arguments
 	}
+	if st.id == "" || st.name == "" {
+		return nil
+	}
 	return b.flushToolCall(ctx, index, st)
 }
 
@@ -229,9 +233,6 @@ func (b *runEventBuilder) flushToolCall(ctx context.Context, index int, st *tool
 		return nil
 	}
 	if st.id == "" || st.name == "" {
-		if st.pendingArguments == "" && !st.started {
-			return nil
-		}
 		return fmt.Errorf("tool call %d missing id or name", index)
 	}
 	if !st.started {
@@ -281,7 +282,7 @@ func (b *runEventBuilder) writeFinish(ctx context.Context, reason string, usage 
 		b.advanceStep()
 		return nil
 	}
-	b.finished = true
+
 	b.finishReason = reason
 	return nil
 }
@@ -307,4 +308,16 @@ func (b *runEventBuilder) commitAssistantMessage() error {
 	b.outputMessages = append(b.outputMessages, msg)
 	b.assistantChunks = nil
 	return nil
+}
+
+func parseMaybeJSON(s string) any {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return map[string]any{}
+	}
+	var v any
+	if err := json.Unmarshal([]byte(s), &v); err == nil {
+		return v
+	}
+	return s
 }

@@ -30,18 +30,22 @@ var (
 )
 
 const (
-	RunStatusQueued    RunStatus = "queued"
-	RunStatusRunning   RunStatus = "running"
-	RunStatusCompleted RunStatus = "completed"
-	RunStatusCancelled RunStatus = "cancelled"
-	RunStatusFailed    RunStatus = "failed"
+	RunStatusQueued      RunStatus = "queued"
+	RunStatusRunning     RunStatus = "running"
+	RunStatusInterrupted RunStatus = "interrupted"
+	RunStatusCompleted   RunStatus = "completed"
+	RunStatusCancelled   RunStatus = "cancelled"
+	RunStatusFailed      RunStatus = "failed"
 )
 
 // CreateRunRequest starts an agent run for a session.
 type CreateRunRequest struct {
-	SessionID    string
-	Messages     []*schema.Message
-	Agent        adk.Agent
+	SessionID string
+	Messages  []*schema.Message
+	Agent     adk.Agent
+	// AgenticAgent accepts Eino’s typed agent instead of Agent.
+	AgenticAgent adk.TypedAgent[*schema.AgenticMessage]
+	RunOptions   []adk.AgentRunOption
 	Metadata     map[string]any
 	OnCompleted  OnRunCompleted
 	OnTerminated OnRunTerminated
@@ -81,6 +85,7 @@ type RunInfo struct {
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	Error     string         `json:"error,omitempty"`
+	Interrupt *Interrupt     `json:"interrupt,omitempty"`
 	Metadata  map[string]any `json:"metadata,omitempty"`
 }
 
@@ -146,7 +151,7 @@ func defaultServiceOptions() serviceOptions {
 }
 
 // NewService creates the core einoai service.
-func NewService(db *redis.Client, opts ...ServiceOption) RunLookupService {
+func NewService(db *redis.Client, opts ...ServiceOption) ResumableService {
 	options := defaultServiceOptions()
 	for _, opt := range opts {
 		if opt != nil {

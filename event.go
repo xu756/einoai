@@ -22,6 +22,7 @@ const (
 	EventReasoningEnd   EventType = "reasoning_end"
 	EventToolCall       EventType = "tool_call"
 	EventToolResult     EventType = "tool_result"
+	EventInterrupted    EventType = "interrupted"
 	EventError          EventType = "error"
 	EventFinish         EventType = "finish"
 )
@@ -40,6 +41,11 @@ type RunEvent struct {
 type EventStream interface {
 	Next(ctx context.Context) (*RunEvent, error)
 	Close() error
+}
+
+// RunCreatedData carries stable settings for protocol replay.
+type RunCreatedData struct {
+	Model string `json:"model,omitempty"`
 }
 
 // TextData carries text block ids and deltas.
@@ -99,3 +105,6 @@ func DecodeEventData[T any](ev *RunEvent) (T, bool) {
 	}
 	return out, true
 }
+
+// IsToolStep identifies a non-terminal model step followed by server-side tools.
+func IsToolStep(reason string) bool { return reason == "tool_calls" || reason == "tool-calls" }
