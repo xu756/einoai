@@ -11,7 +11,7 @@ import (
 )
 
 type runEventBuilder struct {
-	service          *service
+	sink             eventSink
 	sessionID        string
 	runID            string
 	stepIndex        int
@@ -36,9 +36,9 @@ type toolCallState struct {
 	started          bool
 }
 
-func newRunEventBuilder(service *service, sessionID, runID string) *runEventBuilder {
+func newRunEventBuilder(sink eventSink, sessionID, runID string) *runEventBuilder {
 	b := &runEventBuilder{
-		service:   service,
+		sink:      sink,
 		sessionID: sessionID,
 		runID:     runID,
 		toolCalls: make(map[int]*toolCallState),
@@ -104,7 +104,7 @@ func (b *runEventBuilder) writeMessage(ctx context.Context, msg *schema.Message)
 	if msg.Role == schema.Tool {
 		assignSessionMessageID(msg, b.runID, "output", len(b.outputMessages))
 		b.outputMessages = append(b.outputMessages, msg)
-		if _, err := b.service.appendEvent(ctx, b.sessionID, b.runID, EventToolResult, ToolResultData{
+		if _, err := b.sink.appendEvent(ctx, b.sessionID, b.runID, EventToolResult, ToolResultData{
 			ToolCallID: msg.ToolCallID,
 			Name:       msg.ToolName,
 			Content:    parseMaybeJSON(msg.Content),
@@ -147,12 +147,12 @@ func (b *runEventBuilder) writeText(ctx context.Context, delta string) error {
 		return nil
 	}
 	if !b.textStarted {
-		if _, err := b.service.appendEvent(ctx, b.sessionID, b.runID, EventTextStart, TextData{ID: b.textID}); err != nil {
+		if _, err := b.sink.appendEvent(ctx, b.sessionID, b.runID, EventTextStart, TextData{ID: b.textID}); err != nil {
 			return err
 		}
 		b.textStarted = true
 	}
-	_, err := b.service.appendEvent(ctx, b.sessionID, b.runID, EventTextDelta, TextData{ID: b.textID, Delta: delta})
+	_, err := b.sink.appendEvent(ctx, b.sessionID, b.runID, EventTextDelta, TextData{ID: b.textID, Delta: delta})
 	return err
 }
 
@@ -161,12 +161,12 @@ func (b *runEventBuilder) writeReasoning(ctx context.Context, delta string) erro
 		return nil
 	}
 	if !b.reasoningStarted {
-		if _, err := b.service.appendEvent(ctx, b.sessionID, b.runID, EventReasoningStart, ReasoningData{ID: b.reasoningID}); err != nil {
+		if _, err := b.sink.appendEvent(ctx, b.sessionID, b.runID, EventReasoningStart, ReasoningData{ID: b.reasoningID}); err != nil {
 			return err
 		}
 		b.reasoningStarted = true
 	}
-	_, err := b.service.appendEvent(ctx, b.sessionID, b.runID, EventReasoningDelta, ReasoningData{ID: b.reasoningID, Delta: delta})
+	_, err := b.sink.appendEvent(ctx, b.sessionID, b.runID, EventReasoningDelta, ReasoningData{ID: b.reasoningID, Delta: delta})
 	return err
 }
 
@@ -175,13 +175,13 @@ func (b *runEventBuilder) closeOpenBlocks(ctx context.Context) error {
 		return err
 	}
 	if b.reasoningStarted {
-		if _, err := b.service.appendEvent(ctx, b.sessionID, b.runID, EventReasoningEnd, ReasoningData{ID: b.reasoningID}); err != nil {
+		if _, err := b.sink.appendEvent(ctx, b.sessionID, b.runID, EventReasoningEnd, ReasoningData{ID: b.reasoningID}); err != nil {
 			return err
 		}
 		b.reasoningStarted = false
 	}
 	if b.textStarted {
-		if _, err := b.service.appendEvent(ctx, b.sessionID, b.runID, EventTextEnd, TextData{ID: b.textID}); err != nil {
+		if _, err := b.sink.appendEvent(ctx, b.sessionID, b.runID, EventTextEnd, TextData{ID: b.textID}); err != nil {
 			return err
 		}
 		b.textStarted = false
@@ -236,7 +236,7 @@ func (b *runEventBuilder) flushToolCall(ctx context.Context, index int, st *tool
 		return fmt.Errorf("tool call %d missing id or name", index)
 	}
 	if !st.started {
-		if _, err := b.service.appendEvent(ctx, b.sessionID, b.runID, EventToolCall, ToolCallData{
+		if _, err := b.sink.appendEvent(ctx, b.sessionID, b.runID, EventToolCall, ToolCallData{
 			ID:    st.id,
 			Name:  st.name,
 			Index: index,
@@ -250,7 +250,7 @@ func (b *runEventBuilder) flushToolCall(ctx context.Context, index int, st *tool
 	}
 	arguments := st.pendingArguments
 	st.pendingArguments = ""
-	_, err := b.service.appendEvent(ctx, b.sessionID, b.runID, EventToolCall, ToolCallData{
+	_, err := b.sink.appendEvent(ctx, b.sessionID, b.runID, EventToolCall, ToolCallData{
 		ID:        st.id,
 		Name:      st.name,
 		Arguments: arguments,
@@ -275,7 +275,7 @@ func (b *runEventBuilder) writeFinish(ctx context.Context, reason string, usage 
 	if reason != "tool_calls" {
 		output = cloneMessages(b.outputMessages)
 	}
-	if err := b.service.appendFinish(ctx, b.sessionID, b.runID, reason, b.usage, output); err != nil {
+	if err := b.sink.appendFinish(ctx, b.sessionID, b.runID, reason, b.usage, output); err != nil {
 		return err
 	}
 	if reason == "tool_calls" {

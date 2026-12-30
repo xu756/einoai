@@ -67,7 +67,7 @@ func (req Request) validate() error {
 	case req.Store || req.PreviousResponseID != "":
 		return errors.New("stored responses are unsupported; send the full input history")
 	case req.Background:
-		return errors.New("background mode is unsupported; use ?async=true for a run handle")
+		return errors.New("background mode is unsupported")
 	case len(req.Tools) > 0:
 		return errors.New("client-defined tools are unsupported; configure tools on the agent")
 	case req.MaxOutputTokens != nil && *req.MaxOutputTokens <= 0:

@@ -15,6 +15,10 @@ import (
 // subscriber does not interrupt the agent and does not require ResumeRun.
 type ResumableService interface {
 	RunLookupService
+	// LatestRun returns the active run, otherwise the most recent retained terminal run.
+	LatestRun(ctx context.Context, sessionID string) (*RunInfo, error)
+	// StopRun removes one active execution and its replay data. CancelRun keeps its result.
+	StopRun(ctx context.Context, sessionID, runID string) error
 	ResumeRun(ctx context.Context, sessionID, runID string, req ResumeRequest) error
 }
 
@@ -86,14 +90,14 @@ return 1`
 	return nil
 }
 
-func (b *runEventBuilder) awaitResume(ctx context.Context, info *adk.InterruptInfo) (map[string]any, error) {
+func (s *service) awaitResume(ctx context.Context, sessionID, runID string, info *adk.InterruptInfo) (map[string]any, error) {
 	pause := Interrupt{ID: newRunID(), Targets: make(map[string]any)}
 	for _, target := range info.InterruptContexts {
 		if target != nil && target.IsRootCause {
 			pause.Targets[target.ID] = target.Info
 		}
 	}
-	if _, err := b.service.appendEvent(ctx, b.sessionID, b.runID, EventInterrupted, pause); err != nil {
+	if _, err := s.appendEvent(ctx, sessionID, runID, EventInterrupted, pause); err != nil {
 		return nil, err
 	}
 	// The reply can arrive at any instance. Waiting stays subject to the original
@@ -109,7 +113,7 @@ local answer = redis.call("HGET", KEYS[1], "resume")
 if not answer then return "" end
 redis.call("HDEL", KEYS[1], "resume")
 return answer`
-	key := runMetaKey(b.sessionID, b.runID)
+	key := runMetaKey(sessionID, runID)
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -117,7 +121,7 @@ return answer`
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-ticker.C:
-			data, err := b.service.store.rdb.Eval(ctx, consume, []string{key}).Text()
+			data, err := s.store.rdb.Eval(ctx, consume, []string{key}).Text()
 			if err != nil {
 				return nil, err
 			}

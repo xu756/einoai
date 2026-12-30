@@ -91,7 +91,9 @@ func (s *redisEventStream) Next(ctx context.Context) (*RunEvent, error) {
 			return nil, err
 		}
 		if run == nil {
-			return nil, io.EOF
+			// A live subscriber lost the run (for example, StopRun atomically
+			// removed both keys). This is not an ordinary completed stream.
+			return nil, ErrRunNotFound
 		}
 		// The terminal XADD can race with the preceding XREAD timeout. Do
 		// one final non-blocking drain after observing the terminal status.

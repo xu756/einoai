@@ -25,6 +25,7 @@ const (
 type format struct {
 	protocol     string
 	model        string
+	stream       bool
 	includeUsage bool
 	metadata     map[string]string
 }
@@ -32,7 +33,6 @@ type format struct {
 type input struct {
 	format
 	session  string
-	stream   bool
 	messages []*schema.Message
 	options  []adk.AgentRunOption
 }
@@ -145,7 +145,7 @@ func chatSettings(req openai.ChatCompletionsRequest) ([]string, error) {
 }
 
 func (f format) settings() map[string]any {
-	settings := map[string]any{"protocol": f.protocol, "model": f.model, "include_usage": f.includeUsage}
+	settings := map[string]any{"protocol": f.protocol, "model": f.model, "include_usage": f.includeUsage, "stream": f.stream}
 	if f.metadata != nil {
 		settings["response_metadata"] = f.metadata
 	}
@@ -159,7 +159,8 @@ func savedFormat(settings map[string]any) (format, error) {
 	}
 	name, _ := settings["model"].(string)
 	usage, _ := settings["include_usage"].(bool)
-	f := format{protocol: protocol, model: name, includeUsage: usage}
+	stream, _ := settings["stream"].(bool)
+	f := format{protocol: protocol, model: name, includeUsage: usage, stream: protocol == ui || stream}
 	if protocol != response {
 		return f, nil
 	}
@@ -180,9 +181,6 @@ func savedFormat(settings map[string]any) (format, error) {
 func cursor(r *http.Request) (int64, error) {
 	raw := r.Header.Get("Last-Event-ID")
 	if raw == "" {
-		raw = r.URL.Query().Get("starting_after")
-	}
-	if raw == "" {
 		return -1, nil
 	}
 	n, err := strconv.ParseInt(raw, 10, 64)
@@ -190,15 +188,4 @@ func cursor(r *http.Request) (int64, error) {
 		return 0, errors.New("expected a non-negative SSE frame number")
 	}
 	return n, nil
-}
-
-func flag(r *http.Request, name string) (bool, error) {
-	values, ok := r.URL.Query()[name]
-	if !ok {
-		return false, nil
-	}
-	if len(values) != 1 || (values[0] != "true" && values[0] != "false") {
-		return false, errors.New(name + " must be true or false")
-	}
-	return values[0] == "true", nil
 }

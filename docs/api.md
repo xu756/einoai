@@ -1,91 +1,113 @@
 # HTTP API
 
-`cmd/server` 使用 `/api` 前缀。三种协议只在创建时选择，后续操作使用响应头 `Location` 中的路径。`GET /ping` 是示例服务的健康检查。
+示例服务的前缀是 `/api`。**发消息、刷新恢复和继续阅读都用原来的 POST 地址。** 页面只需从路由或业务数据中拿到会话 ID。原请求体、运行 ID 和 SSE 帧号都可以丢失。
 
-## 发起请求
+## 一次请求恢复页面
+
+建议在首次发送前由业务生成会话 ID，放在页面 URL 中。这样即使首个响应头还没到达页面就被刷新，仍然知道要恢复哪个会话。业务鉴权头、Cookie 等照常发送。
+
+```js
+// 页面刷新后，只知道当前会话 ID 和使用的协议
+const response = await fetch("/api/v1/responses", {
+  method: "POST",
+  headers: { "X-Session-ID": sessionId },
+})
+if (response.status === 404) {
+  // 没有可恢复的回答。显示已有历史，等待用户输入。
+} else if (!response.ok) {
+  const { error } = await response.json()
+  // run_interrupted 表示需要人工确认
+  console.error(error)
+} else if (response.headers.get("Content-Type")?.startsWith("text/event-stream")) {
+  // 交给项目原有的 Responses SSE 解析器，替换当前助手气泡
+  await readResponseStream(response.body)
+} else {
+  renderResponse(await response.json())
+}
+```
+
+刷新时请省略 `body`。不要发送 `{}`、`null` 或重新构造上一轮问题。空 POST 是 einoai 的恢复扩展，可用原生 HTTP 调用，标准 SDK 的创建方法可能要求提供输入。无论数据来自 Redis 还是数据库，成功响应都使用对应协议的输出格式，不套 `run` 对象。
+
+| 请求 | 行为 |
+| --- | --- |
+| 标准请求体，未提供 ID | 生成独立 ID 并创建新一轮。AI SDK 提供了顶层 `id` 时用该值 |
+| 标准请求体，带 `X-Session-ID`，没有活动任务 | 创建会话的首轮或下一轮 |
+| 标准请求体，带 `X-Session-ID`，已有活动任务 | 接回正在执行的任务。新正文不会排队，也不会再次执行模型 |
+| 空 POST，带 `X-Session-ID`，任务仍在执行 | 从头重放已生成的内容，再跟随新内容 |
+| 空 POST，带 `X-Session-ID`，任务已结束 | 返回最近一轮结果，Redis 未命中时调用 `LoadLatest` |
+| 空 POST，没有 ID 或没有可恢复记录 | 缺 ID 返回 400，查无记录返回 404。两种情况都不调用模型 |
+
+每次生成仍应提供所需的完整历史。会话 ID 用于定位一次执行，不会自动把数据库历史拼入模型输入。回复只含助手的输出。原问题和更早的对话由业务历史负责恢复。数据库可能已经包含当前助手消息，前端应按响应头 `X-Run-ID` 更新同一条消息，避免重复追加。
+
+## 格式选择
+
+| POST 入口 | 新请求 | 空 POST 恢复 |
+| --- | --- | --- |
+| `/api/usechat/completions` | AI SDK UI Message Stream v1 | 始终 SSE |
+| `/api/v1/chat/completions` | 省略 `stream` 返回 Chat Completion JSON，`stream:true` 返回 SSE | 默认沿用原格式 |
+| `/api/v1/responses` | 省略 `stream` 返回 Response JSON，`stream:true` 返回 SSE | 默认沿用原格式 |
+
+Chat 和 Responses 空 POST 时可用 `Accept: application/json` 或 `Accept: text/event-stream` 显式选择。请求 JSON 时会等待执行结束，已结束的流也能按 SSE 重放。Chat 和 UI 流以 `[DONE]` 结尾，Responses 使用具名终态事件。恢复必须使用原协议，避免把服务端工具和推理事件暴露给其他入口。
 
 ```sh
 base=http://localhost:8080/api
 
-curl -iN "$base/usechat/completions" -H 'Content-Type: application/json' \
-  -d '{"id":"demo","messages":[{"role":"user","parts":[{"type":"text","text":"你好"}]}]}'
+# 三种协议的首次请求
+curl -iN "$base/usechat/completions" -H 'Content-Type: application/json' -H 'X-Session-ID: ui-1' \
+  -d '{"messages":[{"role":"user","parts":[{"type":"text","text":"你好"}]}]}'
 
-curl -iN "$base/v1/chat/completions" -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"你好"}],"stream":true,"stream_options":{"include_usage":true}}'
+curl -iN "$base/v1/chat/completions" -H 'Content-Type: application/json' -H 'X-Session-ID: chat-1' \
+  -d '{"model":"gpt-4o","messages":[{"role":"user","content":"你好"}],"stream":true,"stream_options":{"include_usage":true}}'
 
-curl -i "$base/v1/responses" -H 'Content-Type: application/json' \
-  -d '{"instructions":"回答尽量简短","input":"你好"}'
+curl -iN "$base/v1/responses" -H 'Content-Type: application/json' -H 'X-Session-ID: demo' \
+  -d '{"model":"gpt-4o","input":"写三行诗","stream":true}'
+
+# 页面刷新，原请求体和所有已渲染文本都没了
+curl -iN -X POST "$base/v1/responses" -H 'X-Session-ID: demo'
+
+# 已完成的结果也能一次读成 JSON
+curl -i -X POST "$base/v1/responses" -H 'X-Session-ID: demo' -H 'Accept: application/json'
 ```
 
-| 入口 | 同步默认值 | 流式结束方式 |
+## 局部断线与历史回退
+
+- 页面还保留前半段时，可选传 `Last-Event-ID`，从下一帧开始接收 SSE。帧号从 0 开始，只在解析完一个完整帧后记录。建议同时携带 `X-Run-ID` 防止误用另一轮的游标。两个头任意一个存在时只恢复，不创建任务。指定的运行 ID 必须仍是该会话当前或最近的一轮。
+- 页面内容已丢失时，省略帧号，清空当前助手气泡再从头渲染。HTTP 帧号与 Go 的 `SubscribeRequest.AfterEventID` 使用的 Redis Stream ID 不同。
+- Redis 保留原始事件，重放成本随已生成的事件数增长。Redis 未命中时，`Config.LoadLatest(ctx, sessionID)` 应返回该会话最后一条已完成的 `*einoai.RunResult`，无记录返回 `nil, nil`。保存 `Run`（含原始 `Metadata`、ID、时间和状态）、`Output`、`Usage` 和 `FinishReason` 即可，无需保存完整提示词。只读取本轮 `Output`，不会执行工具。
+- 数据库快照可以恢复完整回答，分片可能与原流不同。带旧帧号时返回 409，请去掉帧号重读。Redis 连接故障返回 500，不会把服务故障当成缓存未命中。
+
+## 停止、删除与人工确认
+
+| 操作 | 调用 | 效果 |
 | --- | --- | --- |
-| `POST /api/usechat/completions` | UI Message Stream v1 | finish、abort 或 error，随后 `[DONE]` |
-| `POST /api/v1/chat/completions` | Chat Completion JSON | `stream:true` 返回 SSE，最后是 `[DONE]` |
-| `POST /api/v1/responses` | Response JSON | `stream:true` 返回具名 SSE 事件，以终态对象结束 |
-
-会话 ID 按 `X-Session-ID`、查询参数 `sessionId`、AI SDK 顶层 `id` 的优先级选择。均未提供时生成独立的临时 ID。每次请求应携带完整输入历史。复用会话 ID 可以互斥和查询当前运行，不会自动补充历史。
-
-请求体只接受一个 JSON 对象。默认上限为 16 MiB，可通过 `Config.MaxBodyBytes` 调整。会话 ID 不能含斜线、反斜线、控制字符或首尾空白，也不能是 `.` 或 `..`。允许使用 `tenant:session` 这类带冒号的会话 ID。查询参数 `async`、`stream`、`result` 分别只接受一个 `true` 或 `false` 值。
-
-创建成功会设置 `X-Session-ID`、`X-Run-ID` 和 `Location`。跨域应用需要在自己的 CORS 中间件中暴露这三个响应头。`Location` 是相对于站点根目录的路径，包含服务配置的前缀。Responses 的 `resp_…` 是协议对象 ID，管理接口使用 `Location` 中的 run ID。
-
-## 异步运行和重连
-
-在任一创建入口加 `?async=true`，请求体格式不变。返回 `202` 和 `{"run":{"session_id":"demo","run_id":"…","status":"queued",…}}`。不要重复提交创建请求来重连。
+| 停止当前轮 | 对原协议地址发送 DELETE，带 `X-Session-ID` | 只移除活动轮。可带 `X-Run-ID` 防止误停下一轮 |
+| 删除会话 | `DELETE /api/sessions/{session}` | 删除该会话全部 Redis 运行记录和事件 |
+| 查询状态 | `GET /api/sessions/{session}` | 返回 Redis 活动轮或最近终态的 `{"run":…}`，没有时为 `{"run":null}` |
+| 提交人工确认 | `POST /api/sessions/{session}` | 仅用于明确的 ADK 中断。普通断线和刷新不需要 |
 
 ```sh
-origin=http://localhost:8080
-headers=$(mktemp)
-curl -sS -D "$headers" "$origin/api/v1/responses?async=true" \
-  -H 'Content-Type: application/json' -H 'X-Session-ID: demo' \
-  -d '{"input":"写三行诗"}'
-location=$(awk 'tolower($1)=="location:" {print $2}' "$headers" | tr -d '\r')
-rm "$headers"
+# 只停止当前轮
+curl -X DELETE "$base/v1/responses" -H 'X-Session-ID: demo'
 
-curl "$origin$location"
-# Chat 和 Responses 可以直接获取 JSON
-curl "$origin$location?result=true"
-curl -N "$origin$location?stream=true"
-# 假设最后完整接收的帧是 id: 3
-curl -N -H 'Last-Event-ID: 3' "$origin$location"
+# 确认要清理整个会话时才执行
+curl -X DELETE "$base/sessions/demo"
 ```
 
-- `GET {Location}` 默认返回 `{"run":…}`，包含运行状态和协议设置。`GET /api/sessions/{session}` 返回当前活动 run，没有时返回 `{"run":null}`。
-- `GET {Location}?result=true` 适用于 Chat 和 Responses。排队、运行或中断时返回 `202` 和当前 run，成功时返回 `200` 和原协议 JSON。重复获取复用同一响应 ID 和创建时间。失败返回 `500`，取消状态以 `GET {Location}` 为准。不能与流式参数或游标组合。AI SDK 请用 SSE。
-- `?stream=true` 或 `Accept: text/event-stream` 让 GET 从头重放并跟随实时事件。带 `Last-Event-ID` 或 `?starting_after=3` 时自动进入流模式，返回指定帧之后的内容。请求头优先。
-- SSE 帧编号从 0 开始。Responses 的 `sequence_number` 与帧号一致。使用支持 SSE 字段的解析器，只在接收完整帧后推进游标。Chat 和 UI 的 `[DONE]` 也占一帧。
-- 服务分批重读 Redis 事件，重建协议状态后跳过已发帧。重连不调用模型或工具，但读取成本随已有事件数增加。Go 接口 `SubscribeRequest.AfterEventID` 使用 Redis Stream ID，两套游标不可混用。
-- `DELETE {Location}` 取消指定 run。`DELETE /api/sessions/{session}` 删除该会话的运行数据。两者成功返回 `202 {"ok":true}`。取消后的 run 为终态，仍可重放，不能继续执行。
+停止和删除都先清理 Redis，成功后同步调用主项目配置的 `AfterStop(ctx, sessionID, runID)` 或 `AfterDelete(ctx, sessionID)`。未配置时仅清理 Redis。回调失败返回 500，Redis 不会自动回滚。业务操作应幂等，并为失败准备重试或补偿。已停止的一轮不会再次触发保存历史的终态回调。仅关闭浏览器连接会保留任务。
 
-## Eino 中断与恢复
-
-连接断开时无需调用恢复接口。仅当 Agent 调用 `adk.Interrupt`、`adk.StatefulInterrupt` 或工具调用 `tool.Interrupt` 等明确暂停时，才需要提交答案。示例可开启 `ENABLE_CONFIRM_TOOL=true`。Chat 和 Responses 的同步 JSON 请求遇到中断时会返回 `202`、`Location` 和 `{"run":…}`。这是本包的扩展。使用只识别标准成功对象的 SDK 时，建议从 HTTP 层处理 `202`，或通过异步创建和共享接口管理确认。
-
-1. 用 `GET {Location}` 查询。等待中的 `run.status` 为 `interrupted`。AI SDK 也会收到 `data-interrupt` 自定义数据帧，两个 OpenAI 协议用共享状态接口查询。
-2. 读取 `run.interrupt.id` 和 `run.interrupt.targets`。后者的键是 Eino 返回的目标 ID，值是该目标公开的提示信息。
-3. 向同一地址 POST 答案。下面的 ID 需要替换成实际值。`targets` 值按 JSON 解码，示例确认工具需要布尔值。自定义工具可用 `tool.GetResumeContext[bool]` 等读取。空 targets 使用 Eino 的隐式恢复语义。
-4. 用 `GET {Location}?result=true` 轮询 JSON，或继续读取原有 SSE、带帧号重连。恢复请求本身仅返回 `202 {"ok":true}`。如果 Agent 再次暂停，使用新的中断 ID。
+需要人工确认时，AI SDK 收到 `data-interrupt`，OpenAI 流保持连接。同步 Chat 和 Responses 返回 409 和 `error.code = "run_interrupted"`。通过状态接口读取 `run.interrupt.id` 及 `run.interrupt.targets`，再提交答案。
 
 ```sh
-curl -X POST "$origin$location" -H 'Content-Type: application/json' \
+curl "$base/sessions/demo"
+curl -X POST "$base/sessions/demo" -H 'Content-Type: application/json' \
   -d '{"interrupt_id":"本次暂停的ID","targets":{"Eino目标ID":true}}'
 ```
 
-同一次暂停只能接受一次答案。确认可提交到共享 Redis 的任一实例，执行仍由原 worker 完成。执行进程退出后无法从内存检查点重启。超时、显式取消和断线续读都不会创建新的 run。
+提交成功返回 202。继续读取原 SSE，或向原协议入口空 POST。重复或过期的答案返回 409。共享 Redis 的其他实例可以提交答案。检查点仍在原执行进程，进程退出后无法从数据库重启未结束的任务。
 
-## 错误与数据边界
+## 接入约束
 
-| 状态 | 含义 |
-| --- | --- |
-| 400 | 请求不合法、未知中断目标、无效游标或不支持的 Responses 字段 |
-| 403 | 会话授权回调拒绝访问 |
-| 404 | 指定的 run 不存在或已经过期，取消时同样检查 |
-| 409 | 会话已有活动 run，或提交了过期、重复的中断答案 |
-| 413 | 创建或恢复的请求体超过限制 |
-| 500 | 流建立之前的服务错误或同步生成失败 |
-
-开始输出流之前，错误使用 `{"error":{"type":"…","message":"…"}}`。流开始后按协议输出错误。模型侧失败对应 Responses 的 `response.failed`，长度或内容过滤对应 `response.incomplete`。本地取消也用 `response.incomplete` 收尾，对象状态为 `cancelled`。断开客户端只关闭本次订阅。
-
-HTTP 查询只公开协议设置和客户端提交的 Responses metadata。上游和 Redis 的内部错误详情不会写入 HTTP 错误或 SSE，业务可通过 Go 接口查看运行失败原因。缺少终态事件的流会报告错误，客户端应检查协议错误帧。
-
-Redis 保存临时事件和运行状态，其中可能含敏感输出、工具数据、暂停提示和业务 metadata。应用负责保护访问权限，避免把密钥放进 metadata。没有历史查询路由。
+- 先认证身份，再配置 `Authorize` 校验会话和操作权限。会话 ID 不是身份凭据。跨域时允许自定义请求头，并暴露 `X-Session-ID` 和 `X-Run-ID`。反向代理应关闭 SSE 缓冲。
+- 会话 ID 不接受首尾空白、斜线、反斜线、控制字符、`.` 和 `..`。支持带冒号的 ID。创建与确认请求只接受一个 JSON 对象，默认上限 16 MiB，超过返回 413。
+- 无效请求返回 400，授权拒绝返回 403，运行不存在返回 404，协议不匹配返回 409。上游和 Redis 错误详情不会作为正常回复发给客户端。开始输出后请检查协议错误帧。
+- 示例服务另提供 `GET /ping` 用于健康检查。

@@ -47,6 +47,9 @@ type CreateRunRequest struct {
 	AgenticAgent adk.TypedAgent[*schema.AgenticMessage]
 	RunOptions   []adk.AgentRunOption
 	Metadata     map[string]any
+	// OnStarted runs once for the worker that acquired this session, before
+	// invoking the agent. An error fails the turn without calling the model.
+	OnStarted    func(context.Context, *RunInfo, []*schema.Message) error
 	OnCompleted  OnRunCompleted
 	OnTerminated OnRunTerminated
 }

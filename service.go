@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -99,7 +100,11 @@ func (s *service) CreateRun(ctx context.Context, req CreateRunRequest) (*RunInfo
 		return nil, err
 	}
 	model, _ := run.Metadata["model"].(string)
-	if _, err := s.appendEvent(detachContext(ctx), run.SessionID, run.RunID, EventRunCreated, RunCreatedData{Model: model}); err != nil {
+	// Use the exact same origin timestamp for Redis and database replays.
+	if _, err := s.store.appendEvent(detachContext(ctx), RunEvent{
+		SessionID: run.SessionID, RunID: run.RunID, Type: EventRunCreated,
+		Data: RunCreatedData{Model: model}, CreatedAt: run.CreatedAt,
+	}); err != nil {
 		_ = s.store.deleteRun(context.Background(), run.SessionID, run.RunID)
 		return nil, err
 	}
@@ -130,6 +135,25 @@ func (s *service) GetRun(ctx context.Context, sessionID string) (*RunInfo, error
 		return nil, nil
 	}
 	return run, nil
+}
+
+func (s *service) LatestRun(ctx context.Context, sessionID string) (*RunInfo, error) {
+	if sessionID == "" {
+		return nil, errors.New("sessionID is required")
+	}
+	return s.store.latestRun(ctx, sessionID)
+}
+
+func (s *service) StopRun(ctx context.Context, sessionID, runID string) error {
+	if sessionID == "" || runID == "" || strings.Contains(runID, ":") {
+		return ErrRunNotFound
+	}
+	if err := s.store.stopRun(ctx, sessionID, runID); err != nil {
+		return err
+	}
+	s.markRunDeleted(runID)
+	s.cancelActiveRun(runID)
+	return nil
 }
 
 // GetRunByID returns persisted metadata for a specific run, including terminal runs.
@@ -164,8 +188,9 @@ func (s *service) DeleteSession(ctx context.Context, sessionID string) error {
 		return err
 	}
 	if run != nil && !isTerminalRunStatus(run.Status) {
-		s.markRunDeleted(run.RunID)
-		_ = s.cancelActiveRun(run.RunID)
+		if err := s.StopRun(ctx, sessionID, run.RunID); err != nil && !errors.Is(err, ErrRunNotFound) {
+			return err
+		}
 	}
 	return s.store.deleteSession(ctx, sessionID)
 }
@@ -290,7 +315,17 @@ func (s *service) startWorker(ctx, persistCtx context.Context, run *RunInfo, req
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	defer stopWatch()
 	go s.watchRunLifecycle(watchCtx, run.SessionID, run.RunID, cancel)
-	err = state.runAgent(ctx, req)
+	if req.OnStarted != nil {
+		started := cloneRunInfo(run)
+		started.Status, started.UpdatedAt = RunStatusRunning, time.Now()
+		if err := req.OnStarted(ctx, started, cloneMessages(req.Messages)); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	err = s.runAgent(ctx, state, req)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -333,6 +368,11 @@ func (s *service) watchRunLifecycle(ctx context.Context, sessionID, runID string
 				continue
 			}
 			if shouldCancelWatchedRun(run) {
+				// A remote stop/delete already removed the Redis keys. Don't
+				// attempt to publish a cancellation or run persistence hooks.
+				if run == nil {
+					s.markRunDeleted(runID)
+				}
 				cancel()
 				return
 			}

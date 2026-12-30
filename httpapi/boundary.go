@@ -45,6 +45,10 @@ func (h handler) authorize(w http.ResponseWriter, r *http.Request, sid string) b
 
 func (h handler) session(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if sid := r.Header.Get("X-Session-ID"); sid != "" && sid != r.PathValue("session") {
+			invalid(w, errors.New("conflicting session IDs"))
+			return
+		}
 		if h.authorize(w, r, r.PathValue("session")) {
 			next(w, r)
 		}
@@ -61,12 +65,24 @@ var (
 // an answer for every earlier pause and must read through those events.
 type clientStream struct {
 	einoai.EventStream
-	stopAtPause bool
+	paused   func() (bool, error)
+	protocol string
 }
 
 func (s clientStream) Next(ctx context.Context) (*einoai.RunEvent, error) {
 	ev, err := s.EventStream.Next(ctx)
 	if err != nil {
+		if errors.Is(err, einoai.ErrRunNotFound) {
+			if s.paused != nil {
+				return nil, einoai.ErrRunNotFound
+			}
+			// Chat has no cancellation finish_reason. Do not report a
+			// successful stop for an output which was explicitly discarded.
+			if s.protocol == chat {
+				return nil, errors.New("run is no longer available")
+			}
+			return &einoai.RunEvent{Type: einoai.EventFinish, Data: einoai.FinishData{FinishReason: "cancelled"}}, nil
+		}
 		if err == io.EOF || errors.Is(err, context.Canceled) {
 			return nil, err
 		}
@@ -75,8 +91,14 @@ func (s clientStream) Next(ctx context.Context) (*einoai.RunEvent, error) {
 	if ev != nil {
 		switch ev.Type {
 		case einoai.EventInterrupted:
-			if s.stopAtPause {
-				return nil, errInterrupted
+			if s.paused != nil {
+				waiting, err := s.paused()
+				if err != nil {
+					return nil, errRunFailed
+				}
+				if waiting {
+					return nil, errInterrupted
+				}
 			}
 		case einoai.EventError:
 			safe := *ev

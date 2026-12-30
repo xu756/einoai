@@ -203,7 +203,7 @@ func TestHeartbeatOnlyRenewsActiveKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.FastForward(21 * time.Second)
-	if db.Exists(runMetaKey("s", "r")) || db.Exists(runEventsKey("s", "r")) || db.Exists(currentRunKey("s")) {
+	if db.Exists(runMetaKey("s", "r")) || db.Exists(runEventsKey("s", "r")) || db.Exists(currentRunKey("s")) || db.Exists(latestRunKey("s")) {
 		t.Fatal("heartbeat retained a terminal run")
 	}
 }
@@ -251,7 +251,7 @@ func TestRedisPauseAcrossInstances(t *testing.T) {
 	if _, err := other.CreateRun(ctx, req); !errors.Is(err, ErrRunActive) {
 		t.Fatalf("lost session ownership: %v", err)
 	}
-	current, err := other.GetRun(ctx, sid)
+	current, err := other.LatestRun(ctx, sid)
 	if err != nil || current == nil || current.Interrupt == nil {
 		t.Fatalf("missing interrupt: %v %v", current, err)
 	}
@@ -277,6 +277,9 @@ func TestRedisPauseAcrossInstances(t *testing.T) {
 			}
 			break
 		}
+	}
+	if last, err := other.LatestRun(ctx, sid); err != nil || last == nil || last.RunID != run.RunID || last.Status != RunStatusCompleted {
+		t.Fatalf("missing completed turn: %v %v", last, err)
 	}
 	if current, err := worker.GetRun(ctx, sid); err != nil || current != nil {
 		t.Fatalf("session still occupied: %v %v", current, err)

@@ -86,10 +86,10 @@ func TestReplayFromEveryFrameAcrossInstances(t *testing.T) {
 			agent := &testAgent{}
 			h, other := handlers(t, agent)
 			w := send(h, "POST", "/api"+tc.path, tc.body)
-			location := w.Header().Get("Location")
+			sid := w.Header().Get("X-Session-ID")
 			body := w.Body.String()
-			if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") || !strings.Contains(body, "hello") || location == "" {
-				t.Fatalf("bad response %d %s %q", w.Code, location, body)
+			if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") || !strings.Contains(body, "hello") || sid == "" {
+				t.Fatalf("bad response %d %s %q", w.Code, sid, body)
 			}
 			if strings.Contains(tc.path, "usechat") {
 				if w.Header().Get("X-Session-ID") != "s1" || w.Header().Get("x-vercel-ai-ui-message-stream") != "v1" || !strings.Contains(body, "reasoning-delta") {
@@ -103,7 +103,7 @@ func TestReplayFromEveryFrameAcrossInstances(t *testing.T) {
 				if !strings.HasPrefix(frame, fmt.Sprintf("id: %d\n", i)) {
 					t.Fatal(frame)
 				}
-				replay := send(other, "GET", location, "", "Last-Event-ID", strconv.Itoa(i))
+				replay := send(other, "POST", "/api"+tc.path, "", "X-Session-ID", sid, "Last-Event-ID", strconv.Itoa(i))
 				if replay.Code != 200 || replay.Body.String() != strings.Join(frames[i+1:], "") {
 					t.Fatalf("resume at %d: %s", i, replay.Body.String())
 				}
@@ -111,10 +111,10 @@ func TestReplayFromEveryFrameAcrossInstances(t *testing.T) {
 			if agent.calls.Load() != 1 {
 				t.Fatal("replay executed agent again")
 			}
-			if w := send(other, "GET", location+"?starting_after=bad", ""); w.Code != 400 {
+			if w := send(other, "POST", "/api"+tc.path, "", "X-Session-ID", sid, "Last-Event-ID", "bad"); w.Code != 400 {
 				t.Fatal(w.Code)
 			}
-			if w := send(other, "GET", location, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"completed"`) {
+			if w := send(other, "GET", "/api/sessions/"+sid, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"completed"`) {
 				t.Fatal(w.Body.String())
 			}
 		})
@@ -127,11 +127,11 @@ func TestHTTPInterruptResumeAndCancel(t *testing.T) {
 			a := &testAgent{pause: true}
 			h, other := handlers(t, a)
 			start := func() *httptest.ResponseRecorder {
-				return send(h, "POST", "/api/v1/responses?async=true", `{"input":"hi"}`, "X-Session-ID", "s")
+				return send(h, "POST", "/api/v1/responses", `{"input":"hi"}`, "X-Session-ID", "s")
 			}
 			w := start()
-			path := w.Header().Get("Location")
-			if w.Code != 202 || path != "/api/sessions/s/runs/"+w.Header().Get("X-Run-ID") {
+			path := "/api/sessions/s"
+			if w.Code != 409 || !strings.Contains(w.Body.String(), "run_interrupted") || w.Header().Get("X-Run-ID") == "" {
 				t.Fatalf("create %d %s", w.Code, w.Body.String())
 			}
 			var result struct {
@@ -155,11 +155,11 @@ func TestHTTPInterruptResumeAndCancel(t *testing.T) {
 			if result.Run.Status != "interrupted" || len(pause.Targets) != 1 {
 				t.Fatal(result.Run)
 			}
-			if start().Code != 409 {
+			if retry := start(); retry.Code != 409 || retry.Header().Get("X-Run-ID") != w.Header().Get("X-Run-ID") {
 				t.Fatal("interrupted run lost session ownership")
 			}
 			if cancel {
-				if w := send(h, "DELETE", path, ""); w.Code != 202 {
+				if w := send(h, "DELETE", "/api/v1/responses", "", "X-Session-ID", "s"); w.Code != 202 {
 					t.Fatal(w.Code)
 				}
 			} else {
@@ -185,13 +185,13 @@ func TestHTTPInterruptResumeAndCancel(t *testing.T) {
 					t.Fatal("duplicate answer accepted")
 				}
 			}
-			stream := send(other, "GET", path+"?stream=true", "").Body.String()
+			replay := send(other, "POST", "/api/v1/responses", "", "X-Session-ID", "s", "Accept", "text/event-stream")
 			if cancel {
-				if !strings.Contains(stream, `"status":"cancelled"`) {
-					t.Fatal(stream)
+				if replay.Code != 404 {
+					t.Fatal(replay.Code, replay.Body)
 				}
-			} else if !strings.Contains(stream, "saved true") || !strings.Contains(stream, "response.completed") {
-				t.Fatal(stream)
+			} else if !strings.Contains(replay.Body.String(), "saved true") || !strings.Contains(replay.Body.String(), "response.completed") {
+				t.Fatal(replay.Body)
 			}
 			if a.calls.Load() != 1 {
 				t.Fatal("run restarted")
@@ -199,7 +199,7 @@ func TestHTTPInterruptResumeAndCancel(t *testing.T) {
 			if w := send(h, "DELETE", "/api/sessions/s", ""); w.Code != 202 {
 				t.Fatal(w.Code)
 			}
-			if w := send(other, "GET", path, ""); w.Code != 404 {
+			if w := send(other, "POST", "/api/v1/responses", "", "X-Session-ID", "s"); w.Code != 404 {
 				t.Fatal(w.Code)
 			}
 		})
@@ -266,7 +266,7 @@ func TestClosingHTTPStreamDoesNotStopRun(t *testing.T) {
 	if pause.Data.ID == "" || id == "" {
 		t.Fatalf("no interrupt: %v", scanner.Err())
 	}
-	path := resp.Header.Get("Location")
+	path := "/api/sessions/drop"
 	targets := map[string]any{}
 	for key := range pause.Data.Targets {
 		targets[key] = true
@@ -275,10 +275,11 @@ func TestClosingHTTPStreamDoesNotStopRun(t *testing.T) {
 	if w := send(other, "POST", path, string(body)); w.Code != 202 {
 		t.Fatal(w.Body.String())
 	}
-	follow, err := http.NewRequestWithContext(ctx, "GET", server.URL+path, nil)
+	follow, err := http.NewRequestWithContext(ctx, "POST", server.URL+"/api/usechat/completions", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	follow.Header.Set("X-Session-ID", "drop")
 	follow.Header.Set("Last-Event-ID", id)
 	tail, err := server.Client().Do(follow)
 	if err != nil {
@@ -324,19 +325,18 @@ func TestJSONPauseAndReadResult(t *testing.T) {
 			a := &testAgent{pause: true}
 			h, other := handlers(t, a)
 			w := send(h, "POST", tc.path, tc.body)
-			path := w.Header().Get("Location")
+			sid := w.Header().Get("X-Session-ID")
+			path := "/api/sessions/" + sid
+			if w.Code != 409 || !strings.Contains(w.Body.String(), "run_interrupted") || strings.Contains(w.Body.String(), `"run":`) {
+				t.Fatal(w.Code, w.Body)
+			}
 			var reply struct{ Run einoai.RunInfo }
-			if w.Code != 202 || path == "" || json.Unmarshal(w.Body.Bytes(), &reply) != nil || reply.Run.Interrupt == nil {
-				t.Fatalf("pause %d %s", w.Code, w.Body)
+			current := send(other, "GET", path, "")
+			if current.Code != 200 || json.Unmarshal(current.Body.Bytes(), &reply) != nil || reply.Run.Interrupt == nil {
+				t.Fatal(current.Body)
 			}
-			if r := send(other, "GET", path+"?result=true", ""); r.Code != 202 {
-				t.Fatal(r.Body)
-			}
-			if r := send(other, "GET", path+"?result=true&stream=true", ""); r.Code != 400 {
-				t.Fatal(r.Code)
-			}
-			if r := send(other, "GET", path+"?stream=typo", ""); r.Code != 400 {
-				t.Fatal(r.Code)
+			if refresh := send(other, "POST", tc.path, "", "X-Session-ID", sid); refresh.Code != 409 || !strings.Contains(refresh.Body.String(), "run_interrupted") {
+				t.Fatal(refresh.Body)
 			}
 			targets := map[string]any{}
 			for id := range reply.Run.Interrupt.Targets {
@@ -346,20 +346,12 @@ func TestJSONPauseAndReadResult(t *testing.T) {
 			if r := send(other, "POST", path, string(answer)); r.Code != 202 {
 				t.Fatal(r.Body)
 			}
-			deadline := time.Now().Add(3 * time.Second)
-			for {
-				result := send(other, "GET", path+"?result=true", "")
-				if result.Code == 202 && time.Now().Before(deadline) {
-					time.Sleep(10 * time.Millisecond)
-					continue
-				}
-				if result.Code != 200 || !strings.Contains(result.Body.String(), tc.id+reply.Run.RunID) || !strings.Contains(result.Body.String(), "saved true") {
-					t.Fatalf("result %d %s", result.Code, result.Body)
-				}
-				if replay := send(h, "GET", path+"?result=true", ""); replay.Body.String() != result.Body.String() || a.calls.Load() != 1 {
-					t.Fatalf("unstable replay: %s", replay.Body)
-				}
-				break
+			result := send(other, "POST", tc.path, "", "X-Session-ID", sid)
+			if result.Code != 200 || !strings.Contains(result.Body.String(), tc.id+reply.Run.RunID) || !strings.Contains(result.Body.String(), "saved true") {
+				t.Fatalf("result %d %s", result.Code, result.Body)
+			}
+			if replay := send(h, "POST", tc.path, "", "X-Session-ID", sid); replay.Body.String() != result.Body.String() || a.calls.Load() != 1 {
+				t.Fatalf("unstable replay: %s", replay.Body)
 			}
 		})
 	}
@@ -394,22 +386,28 @@ func TestSessionAuthorizationAndReplaySettings(t *testing.T) {
 	if w := send(h, "POST", "/v1/responses", body, "X-Session-ID", "bad/id"); w.Code != 400 {
 		t.Fatal(w.Code)
 	}
-	w := send(h, "POST", "/v1/responses?async=true", body, headers...)
-	path := w.Header().Get("Location")
-	if w.Code != 202 || path == "" || strings.Contains(w.Body.String(), "private") {
+	w := send(h, "POST", "/v1/responses", body, headers...)
+	path := "/sessions/authorized"
+	if w.Code != 200 || strings.Contains(w.Body.String(), "private") {
 		t.Fatal(w.Code, w.Body)
 	}
 	for _, tc := range []struct{ method, path string }{
-		{"POST", "/v1/responses"}, {"GET", "/sessions/authorized"}, {"DELETE", "/sessions/authorized"},
-		{"GET", path}, {"GET", path + "?stream=true"}, {"POST", path}, {"DELETE", path},
+		{"POST", "/v1/responses"}, {"DELETE", "/v1/responses"},
+		{"GET", path}, {"POST", path}, {"DELETE", path},
 	} {
 		w := send(h, tc.method, tc.path, body, "X-Session-ID", "authorized")
 		if w.Code != 403 || strings.Contains(w.Body.String(), "private") {
 			t.Fatal(tc, w.Code, w.Body)
 		}
 	}
-	for _, suffix := range []string{"?stream=true", "", "?result=true"} {
-		w := send(h, "GET", path+suffix, "", headers...)
+	if w := send(h, "POST", "/v1/responses", "", "X-Session-ID", "authorized"); w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+	for _, w := range []*httptest.ResponseRecorder{
+		send(h, "GET", path, "", headers...),
+		send(h, "POST", "/v1/responses", "", headers...),
+		send(h, "POST", "/v1/responses", "", append(headers, "Accept", "text/event-stream")...),
+	} {
 		if w.Code != 200 || strings.Contains(w.Body.String(), "private") || !strings.Contains(w.Body.String(), "visible") || !strings.Contains(w.Body.String(), "chosen") {
 			t.Fatal(w.Code, w.Body)
 		}
@@ -441,8 +439,12 @@ func TestProviderFailureStaysPrivate(t *testing.T) {
 	if w.Code != 500 || strings.Contains(w.Body.String(), "private") {
 		t.Fatal(w.Code, w.Body)
 	}
-	for _, suffix := range []string{"", "?stream=true", "?result=true"} {
-		result := send(h, "GET", w.Header().Get("Location")+suffix, "")
+	sid := w.Header().Get("X-Session-ID")
+	for _, result := range []*httptest.ResponseRecorder{
+		send(h, "GET", "/sessions/"+sid, ""),
+		send(h, "POST", "/v1/responses", "", "X-Session-ID", sid),
+		send(h, "POST", "/v1/responses", "", "X-Session-ID", sid, "Accept", "text/event-stream"),
+	} {
 		if !strings.Contains(result.Body.String(), "run failed") || strings.Contains(result.Body.String(), "private") {
 			t.Fatal(result.Body)
 		}

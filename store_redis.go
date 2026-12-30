@@ -38,6 +38,12 @@ func currentRunKey(sessionID string) string {
 	return fmt.Sprintf("chat:sessions:%s:current_run", sessionID)
 }
 
+// The active pointer is also the session lock. Keep the most recently
+// finished run separately so reading it never prevents the next turn.
+func latestRunKey(sessionID string) string {
+	return fmt.Sprintf("chat:sessions:%s:latest_run", sessionID)
+}
+
 func sessionKeysPattern(sessionID string) string {
 	return fmt.Sprintf("chat:sessions:%s:*", escapeRedisGlob(sessionID))
 }
@@ -203,6 +209,49 @@ func (s *redisStore) getCurrentRun(ctx context.Context, sessionID string) (*RunI
 	return run, nil
 }
 
+func (s *redisStore) latestRun(ctx context.Context, sessionID string) (*RunInfo, error) {
+	// MGET sees either side of the atomic handoff in finishRun, never a gap.
+	ids, err := s.rdb.MGet(ctx, currentRunKey(sessionID), latestRunKey(sessionID)).Result()
+	if err != nil {
+		return nil, err
+	}
+	id, _ := ids[0].(string)
+	if id == "" {
+		id, _ = ids[1].(string)
+	}
+	if id == "" {
+		return nil, nil
+	}
+	run, err := s.getRun(ctx, sessionID, id)
+	if err != nil || run == nil || !isTerminalRunStatus(run.Status) {
+		return run, err
+	}
+	// The stream may have been evicted separately from the metadata.
+	n, err := s.rdb.XLen(ctx, runEventsKey(sessionID, id)).Result()
+	if err != nil || n == 0 {
+		return nil, err
+	}
+	return run, nil
+}
+
+func (s *redisStore) stopRun(ctx context.Context, sessionID, runID string) error {
+	// Another worker may already have finished or started the next turn.
+	const stop = `
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call("DEL", KEYS[1], KEYS[2], KEYS[3])
+return 1`
+	removed, err := s.rdb.Eval(ctx, stop, []string{
+		currentRunKey(sessionID), runMetaKey(sessionID, runID), runEventsKey(sessionID, runID),
+	}, runID).Int()
+	if err != nil {
+		return err
+	}
+	if removed == 0 {
+		return ErrRunNotFound
+	}
+	return nil
+}
+
 func (s *redisStore) deleteRun(ctx context.Context, sessionID, runID string) error {
 	if err := s.clearCurrentRunIfMatches(ctx, sessionID, runID); err != nil {
 		return err
@@ -243,7 +292,7 @@ func belongsToSessionKey(sessionID, key string) bool {
 		return false
 	}
 	suffix := strings.TrimPrefix(key, prefix)
-	if suffix == "current_run" {
+	if suffix == "current_run" || suffix == "latest_run" {
 		return true
 	}
 	parts := strings.Split(suffix, ":")
@@ -394,10 +443,12 @@ end
 local id = redis.call("XADD", KEYS[2], "*", "data", ARGV[1], "ts", ARGV[2])
 redis.call("HSET", KEYS[1], "status", ARGV[3], "updated_at", ARGV[2], "error", ARGV[4])
 redis.call("HDEL",KEYS[1],"interrupt","pause_id","resume")
-if redis.call("GET", KEYS[3]) == ARGV[5] then
-	redis.call("DEL", KEYS[3])
-end
 local ttl = tonumber(ARGV[6])
+if redis.call("GET", KEYS[3]) == ARGV[5] then
+ redis.call("SET", KEYS[4], ARGV[5])
+ if ttl > 0 then redis.call("PEXPIRE", KEYS[4], ttl) end
+ redis.call("DEL", KEYS[3])
+end
 if ttl and ttl > 0 then
 	redis.call("PEXPIRE", KEYS[1], ttl)
 	redis.call("PEXPIRE", KEYS[2], ttl)
@@ -407,7 +458,7 @@ return id
 	result, err := s.rdb.Eval(ctx, script, []string{
 		runMetaKey(ev.SessionID, ev.RunID),
 		runEventsKey(ev.SessionID, ev.RunID),
-		currentRunKey(ev.SessionID),
+		currentRunKey(ev.SessionID), latestRunKey(ev.SessionID),
 	}, string(body), ev.CreatedAt.UnixMilli(), string(status), errText, ev.RunID, s.ttlMilliseconds(), string(errorBody)).Result()
 	if err != nil {
 		return nil, err

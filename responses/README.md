@@ -20,7 +20,7 @@
 - `function_call` 和文字型 `function_call_output` 可作为历史输入。并行调用合并到同一条助手消息。工具由服务端 Agent 注册和执行，内部工具步骤与原始推理不写入 Responses 正文。
 - `httpapi` 将 `model`、`temperature`、`top_p` 和 `max_output_tokens` 传给 Eino。`metadata` 随对象返回。`stream` 默认 false，返回 `object: "response"` 和 `output[].content[].text`。
 - 流式响应包含 `response.created`、`response.in_progress`、消息和内容的 added/done 事件、`response.output_text.delta` 以及终态 `response.completed`、`response.incomplete` 或 `response.failed`。序号从 0 递增，没有 `[DONE]`。
-- 不支持 `store:true`、`previous_response_id`、`background:true`、客户端动态工具和 OpenAI 托管资源。暂不支持的请求选项会报错。多轮对话请提交完整历史。异步执行和取消使用[统一 run 地址](../docs/api.md)。
+- 不支持 `store:true`、`previous_response_id`、`background:true`、客户端动态工具和 OpenAI 托管资源。暂不支持的请求选项会报错。多轮对话请提交完整历史。刷新时向原地址发空 POST，停止时发 DELETE，均携带 `X-Session-ID`。详见[重连和停止](../docs/api.md)。
 
 ## 独立使用
 

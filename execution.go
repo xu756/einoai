@@ -8,19 +8,19 @@ import (
 	"github.com/cloudwego/eino/adk"
 )
 
-func (b *runEventBuilder) runAgent(ctx context.Context, req CreateRunRequest) error {
+func (s *service) runAgent(ctx context.Context, b *runEventBuilder, req CreateRunRequest) error {
 	if req.AgenticAgent != nil {
 		messages, err := agenticInput(req.Messages)
 		if err != nil {
 			return err
 		}
-		return runTyped(ctx, b, req.AgenticAgent, messages, b.writeAgentic, req.RunOptions)
+		return runTyped(ctx, s, b, req.AgenticAgent, messages, b.writeAgentic, req.RunOptions)
 	}
-	return runTyped(ctx, b, req.Agent, req.Messages, b.writeMessage, req.RunOptions)
+	return runTyped(ctx, s, b, req.Agent, req.Messages, b.writeMessage, req.RunOptions)
 }
 
 // Both Eino message types share a single run, including across ADK checkpoints.
-func runTyped[M adk.MessageType](ctx context.Context, b *runEventBuilder, agent adk.TypedAgent[M], messages []M, write func(context.Context, M) error, options []adk.AgentRunOption) error {
+func runTyped[M adk.MessageType](ctx context.Context, s *service, b *runEventBuilder, agent adk.TypedAgent[M], messages []M, write func(context.Context, M) error, options []adk.AgentRunOption) error {
 	runner := adk.NewTypedRunner(adk.TypedRunnerConfig[M]{
 		Agent: agent, EnableStreaming: true, CheckPointStore: &checkpointStore{},
 	})
@@ -53,7 +53,7 @@ func runTyped[M adk.MessageType](ctx context.Context, b *runEventBuilder, agent 
 		if ctx.Err() != nil || interrupted == nil {
 			return ctx.Err()
 		}
-		targets, err := b.awaitResume(ctx, interrupted)
+		targets, err := s.awaitResume(ctx, b.sessionID, b.runID, interrupted)
 		if err != nil {
 			return err
 		}
