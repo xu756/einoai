@@ -23,7 +23,7 @@ type resultStream struct {
 
 // ReplayResult rebuilds a completed turn from the Run and Output saved by a
 // completion hook. It never emits Input or the full Messages history. A stored
-// message can span several original deltas, so frame offsets do not carry over.
+// message can span several deltas. Only native Frames retain exact offsets.
 func ReplayResult(ctx context.Context, result *RunResult) (EventStream, error) {
 	if result == nil || result.Run == nil || result.Run.Status != RunStatusCompleted ||
 		result.Run.SessionID == "" || result.Run.RunID == "" || result.Run.CreatedAt.IsZero() {
@@ -33,7 +33,14 @@ func ReplayResult(ctx context.Context, result *RunResult) (EventStream, error) {
 	switch reason {
 	case "":
 		reason = "stop"
-	case "error", "failed", "cancelled", "canceled", "tool_calls", "tool-calls":
+	case "tool_calls", "tool-calls":
+		if len(result.Frames) == 0 {
+			return nil, errors.New("incomplete agent tool step")
+		}
+		// EventFinish marks the run boundary. The actual finish_reason is
+		// contained in the provider payload, including terminal client calls.
+		reason = "stop"
+	case "error", "failed", "cancelled", "canceled":
 		return nil, errors.New("invalid completed run finish reason")
 	}
 	run := result.Run
@@ -42,8 +49,30 @@ func ReplayResult(ctx context.Context, result *RunResult) (EventStream, error) {
 	if _, err := stream.appendEvent(ctx, run.SessionID, run.RunID, EventRunCreated, RunCreatedData{Model: model}); err != nil {
 		return nil, err
 	}
+	if len(result.Frames) > 0 {
+		for i, frame := range result.Frames {
+			if frame.Terminal != (i == len(result.Frames)-1) {
+				return nil, errors.New("invalid saved protocol stream")
+			}
+			if _, err := stream.appendEvent(ctx, run.SessionID, run.RunID, EventProtocol, frame); err != nil {
+				return nil, err
+			}
+		}
+		return stream, stream.appendFinish(ctx, run.SessionID, run.RunID, reason, result.Usage, result.Output)
+	}
 	b := newRunEventBuilder(stream, run.SessionID, run.RunID)
-	for _, msg := range result.Output {
+	chunks := result.UIChunks
+	for i := 0; i <= len(result.Output); i++ {
+		for len(chunks) > 0 && chunks[0].Before == i {
+			if _, err := stream.appendEvent(ctx, run.SessionID, run.RunID, EventUIChunk, chunks[0]); err != nil {
+				return nil, err
+			}
+			chunks = chunks[1:]
+		}
+		if i == len(result.Output) {
+			break
+		}
+		msg := result.Output[i]
 		if msg == nil || (msg.Role != schema.Assistant && msg.Role != schema.Tool) {
 			return nil, errors.New("saved output must contain only assistant and tool messages")
 		}
@@ -53,6 +82,9 @@ func ReplayResult(ctx context.Context, result *RunResult) (EventStream, error) {
 		if err := b.endMessage(ctx); err != nil {
 			return nil, err
 		}
+	}
+	if len(chunks) > 0 {
+		return nil, errors.New("invalid saved UI chunk offset")
 	}
 	if err := b.closeOpenBlocks(ctx); err != nil {
 		return nil, err

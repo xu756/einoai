@@ -1,6 +1,16 @@
 # einoai/responses
 
-`POST /api/v1/responses` 实现面向 Eino Agent 的无状态 Responses 协议子集。可通过 [httpapi](../docs/api.md) 挂载，或单独使用转换与输出函数。
+`POST /api/v1/responses` 可通过 [httpapi](../docs/api.md) 挂载。
+
+## 原生 Responses
+
+`cfg.UseOpenAI(baseURL, key)` 或 `cfg.Responses` 启用原生上游。原始请求保留输入项、托管提示词、`previous_response_id`、`conversation`、`store`、`background`、工具、`reasoning` 和 `text.format` 等选项。标准能力取决于提供商和模型。保留各类 output item、引用、拒答、推理摘要、函数参数、托管工具事件及其序号，终态不会追加 Chat 的 `[DONE]`。
+
+通过 `DecodeNativeRequest(r)` 可取得 SDK 的 `NativeRequest`、stream 开关和错误。`NativeResponse` 和 `NativeEvent` 对应 Go SDK 的 Response 对象与事件联合类型。SDK 版本之外的字段仍保留在原生帧里。
+
+## Eino Agent
+
+以下是无状态 ADK 路由支持的输入示例。
 
 ```json
 {

@@ -1,6 +1,6 @@
 # einoai
 
-在 Go 项目里把一个 Eino ADK Agent 接到 AI SDK、OpenAI Chat Completions 和 OpenAI Responses。三个入口共用同一套 Redis 运行状态、工具调用、取消和恢复逻辑。
+在 Go 项目里接入 AI SDK UI Message Stream、OpenAI Chat Completions 和 OpenAI Responses。三个入口共用 Redis 会话、停止和恢复逻辑。业务可以按入口选择协议原生上游或 Eino ADK Agent。标准 SDK 可以直接创建请求，无需传入任何 einoai 请求头。
 
 **刷新页面只需要会话 ID。** 首次请求向对应协议的地址发送标准请求体。刷新后向原地址发空 POST，传入相同的 `X-Session-ID`。无需找回请求体、响应头或前面收到的文本。
 
@@ -38,15 +38,15 @@ import (
     "github.com/xu756/einoai/httpapi"
 )
 
-func Handler(db *redis.Client, agent adk.Agent) http.Handler {
+func Handler(db *redis.Client, agent adk.Agent, baseURL, apiKey string) http.Handler {
     svc := einoai.NewService(db)
-    return httpapi.New(svc, httpapi.Config{
-        Prefix: "/api",
-        Model:  "gpt-4o",
-        Agent:  agent,
-    })
+    cfg := httpapi.Config{Prefix: "/api", Model: "gpt-4o", Agent: agent}
+    cfg.UseOpenAI(baseURL, apiKey)
+    return httpapi.New(svc, cfg)
 }
 ```
+
+这里的 `baseURL` 包含 `/v1`。两个 OpenAI 入口分别请求上游的同名接口，保留客户端工具、结构化输出、多候选、托管上下文及所有上游生成的事件。`useChat` 继续调用传入的 Agent。要让三个入口都由本地 Agent 执行，省略 `cfg.UseOpenAI` 即可。需要自有 UI 上游时，设置 `cfg.UseChat = &httpapi.Endpoint{URL: uiURL}`。详见[路由与官方 SDK 示例](docs/api.md)。
 
 返回值是标准 `http.Handler`。可以直接挂到 `http.ServeMux`，也可以用 `gin.WrapH` 接入 Gin。使用 Eino 新的 typed agent 时，把 `Agent` 换成 `AgenticAgent`。两者只填一个。请求的 `model` 优先，省略时采用 `Config.Model`。两者都会作为 Eino 模型选项传入。都为空时使用 Agent 自身配置，响应不会猜测模型名。
 
@@ -65,7 +65,7 @@ AfterStop:   repo.DeleteTurn,  // func(context.Context, string, string) error
 AfterDelete: repo.DeleteChat,  // func(context.Context, string) error
 ```
 
-`SaveResult` 只需保存 `Run`（保留 `Metadata`）、`Output`、`Usage` 和 `FinishReason`。主项目按会话 ID 返回最近完成的一轮，查无记录返回 `nil, nil`。停止与删除都会先清 Redis，再调用对应业务回调。详见 [HTTP API](docs/api.md)。
+`SaveResult` 保存 `Run`（保留 `Metadata`）、`Output`、`Usage` 和 `FinishReason`。**原生协议还需保存 `Frames`，ADK 自定义 UI 部件还需保存 `UIChunks`**。原生调用的 `Input` 和 `Output` 仅为 Eino 可表达的投影，工具、多候选和托管资源以原始帧为准。主项目按会话 ID 返回最近完成的一轮，查无记录返回 `nil, nil`。停止与删除都会先清 Redis，再调用对应业务回调。详见 [HTTP API](docs/api.md)。
 
 示例服务没有内置租户鉴权。生产项目应先在中间件中验证调用者身份，再用 `Config.Authorize` 校验会话归属和操作权限。这个回调默认关闭。创建、查询、重连、提交答案、取消和删除都经过它。创建时先校验解析出的会话 ID，若 `Configure` 改写了 ID，还会校验新值。由服务端生成临时 ID 时，业务也要处理首次授权。
 
@@ -87,7 +87,9 @@ cp cmd/server/.env.example .env
 go run ./cmd/server
 ```
 
-`OPENAI_PROTOCOL=chat`（默认）使用 Eino 的 Chat Completions 模型。`OPENAI_PROTOCOL=responses` 使用 `agenticopenai.NewResponsesModel` 和 typed agent。两种配置都提供全部三个客户端入口。`OPENAI_BASE_URL` 填基础地址，如 `https://api.openai.com/v1`。`ENABLE_CONFIRM_TOOL=true` 启用示例确认工具。
+`OPENAI_MODE=auto` 默认将 Chat 和 Responses 请求交给匹配的原生上游，启用 `ENABLE_CONFIRM_TOOL=true` 时三个入口全部走 ADK。`OPENAI_MODE=agent` 强制使用 ADK，适合只支持一种模型接口或必须执行本地工具的项目。`OPENAI_MODE=native` 与确认工具同时启用会在启动时报告配置错误。示例中的 `useChat` 始终由 ADK 提供。
+
+ADK 的 `OPENAI_PROTOCOL=chat`（默认）使用 Eino 的 Chat Completions 模型。`OPENAI_PROTOCOL=responses` 使用 `agenticopenai.NewResponsesModel` 和 typed agent。两种配置都提供全部三个客户端入口。`OPENAI_BASE_URL` 填基础地址，如 `https://api.openai.com/v1`。`ENABLE_CONFIRM_TOOL=true` 启用示例确认工具。
 
 ## HTTP 入口
 
@@ -98,9 +100,10 @@ go run ./cmd/server
 | AI SDK UI Message Stream | `/api/usechat/completions` | POST、DELETE |
 | OpenAI Chat Completions | `/api/v1/chat/completions` | POST、DELETE |
 | OpenAI Responses | `/api/v1/responses` | POST、DELETE |
+| AI SDK 默认的活动流探测 | `/api/usechat/completions/{session}/stream` | GET |
 | 查看状态、提交人工确认、删除会话 | `/api/sessions/{session}` | GET、POST、DELETE |
 
-Responses 当前支持无状态请求、文本输出、图片和文件输入、服务端工具执行和用量统计。传入完整历史，不提供 OpenAI 托管会话或客户端自定义工具执行。
+原生模式覆盖上述三个生成入口的请求体、响应体和流事件。具体能力由配置的上游和模型决定。OpenAI 其他资源的管理接口不在本包范围内。ADK 模式支持本地工具、人工确认和文本输出，其参数映射见各协议文档。
 
 ## 直接使用 Go 核心
 
@@ -141,4 +144,11 @@ go vet ./...
 
 ```sh
 EINOAI_TEST_REDIS_ADDR=127.0.0.1:6379 go test -count=1 -run TestRedisPauseAcrossInstances .
+```
+
+可选的 JavaScript 联调使用 Node.js 22+，只请求本地测试服务，依赖版本由锁文件固定。
+
+```sh
+npm ci --prefix integration/sdk --ignore-scripts
+EINOAI_TEST_SDK=1 go test -count=1 -run TestJavaScriptSDKs ./httpapi
 ```

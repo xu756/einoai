@@ -12,6 +12,8 @@ import (
 type EventType string
 
 const (
+	EventUIChunk        EventType = "ui_chunk"
+	EventProtocol       EventType = "protocol"
 	EventRunCreated     EventType = "run_created"
 	EventRunStarted     EventType = "run_started"
 	EventTextStart      EventType = "text_start"

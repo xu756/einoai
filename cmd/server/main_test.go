@@ -65,6 +65,7 @@ func TestSDKRoundTrip(t *testing.T) {
 			t.Setenv("OPENAI_BASE_URL", upstream.URL+"/v1")
 			t.Setenv("MODEL_NAME", "default")
 			t.Setenv("OPENAI_PROTOCOL", protocol)
+			t.Setenv("OPENAI_MODE", "agent")
 			t.Setenv("ENABLE_CONFIRM_TOOL", "false")
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
@@ -223,6 +224,7 @@ data: [DONE]
 			t.Setenv("OPENAI_BASE_URL", upstream.URL+"/v1")
 			t.Setenv("MODEL_NAME", "test")
 			t.Setenv("OPENAI_PROTOCOL", protocol)
+			t.Setenv("OPENAI_MODE", "agent")
 			t.Setenv("ENABLE_CONFIRM_TOOL", "true")
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
@@ -278,5 +280,35 @@ data: [DONE]
 				}
 			}
 		})
+	}
+}
+
+func TestBackendPolicy(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "example")
+	t.Setenv("OPENAI_PROTOCOL", "chat")
+	t.Setenv("MODEL_NAME", "test")
+	t.Setenv("OPENAI_BASE_URL", "https://example.org/v1/")
+	for _, tc := range []struct {
+		mode, confirm   string
+		native, invalid bool
+	}{
+		{"", "false", true, false}, {"agent", "false", false, false}, {"native", "false", true, false},
+		{"auto", "true", false, false}, {"native", "true", false, true}, {"unknown", "false", false, true},
+	} {
+		t.Setenv("OPENAI_MODE", tc.mode)
+		t.Setenv("ENABLE_CONFIRM_TOOL", tc.confirm)
+		cfg, err := serverConfig(t.Context())
+		if (err != nil) != tc.invalid {
+			t.Fatalf("%v: %v", tc, err)
+		}
+		if tc.invalid {
+			continue
+		}
+		if (cfg.ChatCompletions != nil) != tc.native || (cfg.Responses != nil) != tc.native || cfg.UseChat != nil || cfg.Agent == nil {
+			t.Fatalf("bad routing for %v", tc)
+		}
+		if tc.native && (cfg.ChatCompletions.URL != "https://example.org/v1/chat/completions" || cfg.Responses.URL != "https://example.org/v1/responses") {
+			t.Fatal("invalid endpoint")
+		}
 	}
 }

@@ -11,6 +11,9 @@ import (
 )
 
 type runEventBuilder struct {
+	uiChunks         []UIChunkData
+	frames           []ProtocolFrame
+	providerReason   string
 	sink             eventSink
 	sessionID        string
 	runID            string

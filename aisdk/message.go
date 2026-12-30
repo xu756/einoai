@@ -11,6 +11,7 @@ import (
 )
 
 const (
+	uiOriginalKey      = "_einoai_ui_original"
 	uiIDExtraKey       = "_einoai_ui_id"
 	uiMetadataExtraKey = "_einoai_ui_metadata"
 )
@@ -26,6 +27,30 @@ func ToSchemaMessages(req CreateRunRequest) ([]*schema.Message, error) {
 		converted, err := toSchemaMessages(m)
 		if err != nil {
 			return nil, err
+		}
+		// Preserve UI-only parts and tool state across schema projections.
+		if len(converted) == 0 && len(m.Parts) > 0 {
+			converted = []*schema.Message{{Role: schema.Assistant}}
+			attachUIExtra(converted[0], m)
+		}
+		plain := len(m.Parts) == 1 && m.Parts[0].Type == "text" && m.Parts[0].ID == "" &&
+			m.Parts[0].ProviderMetadata == nil && m.Parts[0].Citations == nil && m.Parts[0].State == "" &&
+			len(m.MetadataValue) == 0 && m.Role != "assistant"
+		if len(converted) > 0 && !plain {
+			raw, err := json.Marshal(m)
+			if err != nil {
+				return nil, err
+			}
+			for i, msg := range converted {
+				if msg.Extra == nil {
+					msg.Extra = map[string]any{}
+				}
+				original := ""
+				if i == 0 {
+					original = string(raw)
+				}
+				msg.Extra[uiOriginalKey] = original
+			}
 		}
 		msgs = append(msgs, converted...)
 	}
@@ -80,8 +105,14 @@ func assistantToSchemaMessages(m Message) ([]*schema.Message, error) {
 			current.Content += part.Text
 		case part.Type == "reasoning":
 			current.ReasoningContent += part.Text
-		case strings.HasPrefix(part.Type, "tool-"):
+		case strings.HasPrefix(part.Type, "tool-") || part.Type == "dynamic-tool":
 			name := strings.TrimPrefix(part.Type, "tool-")
+			if part.Type == "dynamic-tool" {
+				name = part.ToolName
+			}
+			if name == "" {
+				return nil, errors.New("missing tool name")
+			}
 			arguments, err := marshalPartValue(part.Input)
 			if err != nil {
 				return nil, fmt.Errorf("marshal tool input %s: %w", name, err)
@@ -94,7 +125,7 @@ func assistantToSchemaMessages(m Message) ([]*schema.Message, error) {
 					Arguments: arguments,
 				},
 			})
-			if part.State == "output-available" || part.State == "output-error" {
+			if part.State == "output-available" || part.State == "output-error" || part.State == "output-denied" {
 				flushCurrent()
 				content, err := marshalToolOutput(part)
 				if err != nil {
@@ -120,6 +151,17 @@ func FromSchemaMessages(messages []*schema.Message) []Message {
 		msg := messages[i]
 		if msg == nil {
 			continue
+		}
+		if original, ok := msg.Extra[uiOriginalKey].(string); ok {
+			if original == "" {
+				continue
+			}
+			var m Message
+			if json.Unmarshal([]byte(original), &m) == nil {
+				mergeUsageMetadata(&m, msg)
+				out = append(out, m)
+				continue
+			}
 		}
 		if msg.Role == schema.Tool {
 			if len(out) == 0 || out[len(out)-1].Role != "assistant" {
@@ -309,6 +351,9 @@ func marshalPartValue(v any) (string, error) {
 }
 
 func marshalToolOutput(part Part) (string, error) {
+	if part.State == "output-denied" {
+		return marshalPartValue(map[string]any{"denied": true, "reason": part.Approval["reason"]})
+	}
 	if part.State == "output-error" {
 		return marshalPartValue(map[string]any{"error": part.ErrorText})
 	}

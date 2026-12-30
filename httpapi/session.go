@@ -8,8 +8,7 @@ import (
 	"github.com/xu756/einoai/internal/jsonbody"
 )
 
-// The shared session resource is for explicit management only. Protocol
-// responses are always read by posting to the original completion endpoint.
+// The shared session resource is for explicit management only.
 func (h handler) current(w http.ResponseWriter, r *http.Request) {
 	run, err := h.svc.LatestRun(r.Context(), r.PathValue("session"))
 	if err != nil {

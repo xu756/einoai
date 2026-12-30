@@ -20,7 +20,7 @@ type chatCompletionChunk struct {
 	ID           string   `json:"id"`
 	Object       string   `json:"object"`
 	Created      int64    `json:"created"`
-	Model        string   `json:"model,omitempty"`
+	Model        string   `json:"model"`
 	Choices      []choice `json:"choices"`
 	Usage        *usage   `json:"usage,omitempty"`
 	IncludeUsage bool     `json:"-"`
@@ -30,6 +30,7 @@ type choice struct {
 	Index        int   `json:"index"`
 	Delta        delta `json:"delta"`
 	FinishReason any   `json:"finish_reason"`
+	Logprobs     any   `json:"logprobs"`
 }
 
 type delta struct {
@@ -134,7 +135,7 @@ func (c chatCompletionChunk) MarshalJSON() ([]byte, error) {
 			ID      string   `json:"id"`
 			Object  string   `json:"object"`
 			Created int64    `json:"created"`
-			Model   string   `json:"model,omitempty"`
+			Model   string   `json:"model"`
 			Choices []choice `json:"choices"`
 			Usage   *usage   `json:"usage"`
 		}
@@ -151,7 +152,7 @@ func (c chatCompletionChunk) MarshalJSON() ([]byte, error) {
 		ID      string   `json:"id"`
 		Object  string   `json:"object"`
 		Created int64    `json:"created"`
-		Model   string   `json:"model,omitempty"`
+		Model   string   `json:"model"`
 		Choices []choice `json:"choices"`
 		Usage   *usage   `json:"usage,omitempty"`
 	}
@@ -231,7 +232,7 @@ collect:
 	}
 	message := map[string]any{
 		"role":    "assistant",
-		"content": content.String(),
+		"content": content.String(), "refusal": nil, "annotations": []any{},
 	}
 	body := map[string]any{
 		"id":      state.completionID,
@@ -239,8 +240,8 @@ collect:
 		"created": state.created,
 		"model":   req.Model,
 		"choices": []map[string]any{{
-			"index":         0,
-			"message":       message,
+			"index":   0,
+			"message": message, "logprobs": nil,
 			"finish_reason": finishReason,
 		}},
 	}
@@ -351,7 +352,7 @@ func (w chatCompletionStreamWriter) writeDone() error {
 	return sse.Write(w.writer, w.flush, "", nil)
 }
 func (w chatCompletionStreamWriter) writeErrorData(message string) error {
-	return sse.Write(w.writer, w.flush, "", map[string]any{"error": map[string]any{"message": message, "type": "server_error"}})
+	return sse.Write(w.writer, w.flush, "", map[string]any{"error": map[string]any{"message": message, "type": "server_error", "code": nil, "param": nil}})
 }
 
 func (w chatCompletionStreamWriter) writeStreamError(err error) error {

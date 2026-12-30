@@ -2,6 +2,59 @@
 
 示例服务的前缀是 `/api`。**发消息、刷新恢复和继续阅读都用原来的 POST 地址。** 页面只需从路由或业务数据中拿到会话 ID。原请求体、运行 ID 和 SSE 帧号都可以丢失。
 
+## 按协议选择执行方式
+
+| 入口 | 原生配置 | 留空时 |
+| --- | --- | --- |
+| Chat Completions | `cfg.ChatCompletions` | ADK 生成单个文本候选 |
+| Responses | `cfg.Responses` | ADK 生成无状态 Response |
+| AI SDK UI | `cfg.UseChat` | ADK 输出 UI Message Stream v1，支持工具暂停 |
+
+`cfg.UseOpenAI("https://api.openai.com/v1", key)` 一次配置前两项。单独配置时传 `&httpapi.Endpoint{URL: 完整地址, APIKey: 服务端密钥}`。原生请求在同一个后台 worker 中执行，应用的 `Authorize`、`Configure`、运行钩子、Redis、停止和断线续读都有效。原生入口直接调用协议上游，不执行本地 ADK 工具或人工确认。必须由 ADK 审批的入口请保留 Agent 路由。
+
+客户端仅需设置 SDK 的服务地址以及**业务身份凭据**。使用 OpenAI JavaScript SDK 时，普通调用可以这样写。
+
+```js
+import OpenAI from "openai"
+
+const client = new OpenAI({
+  baseURL: "http://localhost:8080/api/v1",
+  apiKey: process.env.APP_TOKEN,
+})
+const reply = await client.chat.completions.create({
+  model: "gpt-4o",
+  messages: [{ role: "user", content: "用 JSON 给出一个颜色" }],
+  response_format: { type: "json_object" },
+})
+console.log(reply.choices[0].message.content)
+
+const stream = await client.responses.create({
+  model: "gpt-4o", input: "写一句问候", stream: true,
+}, { headers: { "X-Session-ID": "example" } })
+for await (const event of stream) {
+  if (event.type === "response.output_text.delta") process.stdout.write(event.delta)
+}
+```
+
+`X-Session-ID` 可选，指定它就能在刷新时定位该轮。会话 ID 只控制本包的执行与重放，OpenAI 的 `previous_response_id` 和 `conversation` 由原生上游处理。请求中省略模型时，可使用服务端默认模型。使用托管提示词或已有上下文时保留上游的模型选择。原生请求的模型参数及工具组合由上游验证，支持的字段和事件可随上游扩展。
+
+原生模式只向配置好的地址发送 POST，不复制客户端的 Authorization、Cookie、会话头或查询串，也不跟随重定向。配置 `Endpoint.Transport` 可接入自己的认证和网络策略。多租户共用提供商密钥时，业务需要在 `Configure` 中校验模型、工具、文件、会话和前序响应等资源的归属。此时 `r.Body` 可读取原始请求。调整 `req.Messages` 只影响 Eino 投影，不能改写原生请求。提供商返回的有效请求错误保留状态和错误对象，密钥验证错误与内部故障会脱敏。
+
+### AI SDK 默认重连
+
+```js
+import { DefaultChatTransport } from "ai"
+import { useChat } from "@ai-sdk/react"
+
+const { messages, sendMessage } = useChat({
+  id: sessionId,
+  resume: true,
+  transport: new DefaultChatTransport({ api: "/api/usechat/completions" }),
+})
+```
+
+保持 `id` 与业务会话一致。默认 transport 调用 `GET /api/usechat/completions/{session}/stream`。存在活动 UI 流时从头接回，无活动流时返回 204。这个入口与空 POST 共用鉴权，空 POST 还可以读取已结束的回答。关闭客户端连接只会断开订阅，要停止后台执行仍需发送 DELETE。
+
 ## 一次请求恢复页面
 
 建议在首次发送前由业务生成会话 ID，放在页面 URL 中。这样即使首个响应头还没到达页面就被刷新，仍然知道要恢复哪个会话。业务鉴权头、Cookie 等照常发送。
@@ -37,7 +90,7 @@ if (response.status === 404) {
 | 空 POST，带 `X-Session-ID`，任务已结束 | 返回最近一轮结果，Redis 未命中时调用 `LoadLatest` |
 | 空 POST，没有 ID 或没有可恢复记录 | 缺 ID 返回 400，查无记录返回 404。两种情况都不调用模型 |
 
-每次生成仍应提供所需的完整历史。会话 ID 用于定位一次执行，不会自动把数据库历史拼入模型输入。回复只含助手的输出。原问题和更早的对话由业务历史负责恢复。数据库可能已经包含当前助手消息，前端应按响应头 `X-Run-ID` 更新同一条消息，避免重复追加。
+ADK 模式每次生成仍应提供所需的完整历史。会话 ID 用于定位一次执行，不会自动把数据库历史拼入模型输入。回复只含助手的输出。原问题和更早的对话由业务历史负责恢复。数据库可能已经包含当前助手消息，前端应按响应头 `X-Run-ID` 更新同一条消息，避免重复追加。
 
 ## 格式选择
 
@@ -47,7 +100,7 @@ if (response.status === 404) {
 | `/api/v1/chat/completions` | 省略 `stream` 返回 Chat Completion JSON，`stream:true` 返回 SSE | 默认沿用原格式 |
 | `/api/v1/responses` | 省略 `stream` 返回 Response JSON，`stream:true` 返回 SSE | 默认沿用原格式 |
 
-Chat 和 Responses 空 POST 时可用 `Accept: application/json` 或 `Accept: text/event-stream` 显式选择。请求 JSON 时会等待执行结束，已结束的流也能按 SSE 重放。Chat 和 UI 流以 `[DONE]` 结尾，Responses 使用具名终态事件。恢复必须使用原协议，避免把服务端工具和推理事件暴露给其他入口。
+Chat 和 Responses 空 POST 时可用 `Accept: application/json` 或 `Accept: text/event-stream` 显式选择。请求 JSON 时会等待执行结束，已结束的流也能按 SSE 重放。Chat 和 UI 流以 `[DONE]` 结尾，Responses 使用具名终态事件。原生模式默认保留上游原始 JSON 或每条 SSE 的事件名和负载，仅为传输分配新的数字帧号。显式要求切换格式时会转换已保存的结果，例如将 Responses 终态中的 `response` 提取为 JSON。由 JSON 生成的流无法还原原始分词和工具执行过程。需要精确重放请沿用原格式。恢复必须使用原协议，避免把服务端工具和推理事件暴露给其他入口。
 
 ```sh
 base=http://localhost:8080/api
@@ -73,8 +126,8 @@ curl -i -X POST "$base/v1/responses" -H 'X-Session-ID: demo' -H 'Accept: applica
 
 - 页面还保留前半段时，可选传 `Last-Event-ID`，从下一帧开始接收 SSE。帧号从 0 开始，只在解析完一个完整帧后记录。建议同时携带 `X-Run-ID` 防止误用另一轮的游标。两个头任意一个存在时只恢复，不创建任务。指定的运行 ID 必须仍是该会话当前或最近的一轮。
 - 页面内容已丢失时，省略帧号，清空当前助手气泡再从头渲染。HTTP 帧号与 Go 的 `SubscribeRequest.AfterEventID` 使用的 Redis Stream ID 不同。
-- Redis 保留原始事件，重放成本随已生成的事件数增长。Redis 未命中时，`Config.LoadLatest(ctx, sessionID)` 应返回该会话最后一条已完成的 `*einoai.RunResult`，无记录返回 `nil, nil`。保存 `Run`（含原始 `Metadata`、ID、时间和状态）、`Output`、`Usage` 和 `FinishReason` 即可，无需保存完整提示词。只读取本轮 `Output`，不会执行工具。
-- 数据库快照可以恢复完整回答，分片可能与原流不同。带旧帧号时返回 409，请去掉帧号重读。Redis 连接故障返回 500，不会把服务故障当成缓存未命中。
+- Redis 保留原始事件，重放成本随已生成的事件数增长。Redis 未命中时，`Config.LoadLatest(ctx, sessionID)` 应返回该会话最后一条已完成的 `*einoai.RunResult`，无记录返回 `nil, nil`。保存 `Run`（含原始 `Metadata`、ID、时间和状态）、`Output`、`Usage` 和 `FinishReason`，同时保留非空的 `Frames` 与 `UIChunks`。无需回传 `Input` 或整段 `Messages`。原生帧可能包含工具输出、文件、指令和上游生成的推理数据，请按业务隐私与保留策略管理。
+- 原生 `Frames` 保存了准确边界，数据库重放也接受旧帧号。只保留消息的 ADK 快照会重新分片，带旧帧号时返回 409，请去掉帧号重读。Redis 连接故障返回 500，不会把服务故障当成缓存未命中。
 
 ## 停止、删除与人工确认
 
@@ -95,7 +148,9 @@ curl -X DELETE "$base/sessions/demo"
 
 停止和删除都先清理 Redis，成功后同步调用主项目配置的 `AfterStop(ctx, sessionID, runID)` 或 `AfterDelete(ctx, sessionID)`。未配置时仅清理 Redis。回调失败返回 500，Redis 不会自动回滚。业务操作应幂等，并为失败准备重试或补偿。已停止的一轮不会再次触发保存历史的终态回调。仅关闭浏览器连接会保留任务。
 
-需要人工确认时，AI SDK 收到 `data-interrupt`，OpenAI 流保持连接。同步 Chat 和 Responses 返回 409 和 `error.code = "run_interrupted"`。通过状态接口读取 `run.interrupt.id` 及 `run.interrupt.targets`，再提交答案。
+原生模式结束的是这次 HTTP 调用。若上游接受 `background:true` 并返回排队结果，回放会读到该结果。查询、取消上游后台任务及删除托管资源需要调用上游自己的接口。
+
+ADK 需要人工确认时，AI SDK 收到 `data-interrupt`，OpenAI 流保持连接。同步 Chat 和 Responses 返回 409 和 `error.code = "run_interrupted"`。通过状态接口读取 `run.interrupt.id` 及 `run.interrupt.targets`，再提交答案。
 
 ```sh
 curl "$base/sessions/demo"

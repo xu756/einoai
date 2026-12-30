@@ -35,7 +35,9 @@ func (s *service) invokeRunHooks(ctx context.Context, onCompleted OnRunCompleted
 			terminal = &RunResult{
 				Run: cloneRunInfo(result.Run), Input: cloneMessages(result.Input),
 				Output: cloneMessages(result.Output), Messages: cloneMessages(result.Messages),
-				Usage: cloneTokenUsage(result.Usage), FinishReason: result.FinishReason,
+				UIChunks: append([]UIChunkData(nil), result.UIChunks...),
+				Frames:   append([]ProtocolFrame(nil), result.Frames...),
+				Usage:    cloneTokenUsage(result.Usage), FinishReason: result.FinishReason,
 			}
 		}
 		s.invokeCompletionHook(ctx, sessionID, runID, OnRunCompleted(onTerminated), terminal)

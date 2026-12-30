@@ -10,6 +10,7 @@ import (
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
+	"github.com/xu756/einoai"
 	"github.com/xu756/einoai/aisdk"
 	"github.com/xu756/einoai/openai"
 	"github.com/xu756/einoai/responses"
@@ -24,15 +25,24 @@ const (
 // Save only the settings needed to reproduce frames, never the prompt.
 type format struct {
 	protocol     string
+	native       bool
+	sampling     *sampling
 	model        string
 	stream       bool
 	includeUsage bool
 	metadata     map[string]string
 }
 
+type sampling struct {
+	Temperature     *float64 `json:"temperature,omitempty"`
+	TopP            *float64 `json:"top_p,omitempty"`
+	MaxOutputTokens *int     `json:"max_output_tokens,omitempty"`
+}
+
 type input struct {
 	format
 	session  string
+	runner   einoai.ProtocolRunner
 	messages []*schema.Message
 	options  []adk.AgentRunOption
 }
@@ -77,6 +87,9 @@ func decode(protocol string, body io.Reader, defaultModel string) (input, error)
 		}
 		in.model, in.stream, in.metadata = req.Model, req.Stream, req.Metadata
 		temperature, topP, maxTokens = req.Temperature, req.TopP, req.MaxOutputTokens
+		if temperature != nil || topP != nil || maxTokens != nil {
+			in.sampling = &sampling{temperature, topP, maxTokens}
+		}
 		in.messages, err = responses.ToSchemaMessages(req)
 	}
 	if err != nil {
@@ -146,6 +159,12 @@ func chatSettings(req openai.ChatCompletionsRequest) ([]string, error) {
 
 func (f format) settings() map[string]any {
 	settings := map[string]any{"protocol": f.protocol, "model": f.model, "include_usage": f.includeUsage, "stream": f.stream}
+	if f.native {
+		settings["native"] = true
+	}
+	if f.sampling != nil {
+		settings["sampling"] = *f.sampling
+	}
 	if f.metadata != nil {
 		settings["response_metadata"] = f.metadata
 	}
@@ -160,9 +179,19 @@ func savedFormat(settings map[string]any) (format, error) {
 	name, _ := settings["model"].(string)
 	usage, _ := settings["include_usage"].(bool)
 	stream, _ := settings["stream"].(bool)
-	f := format{protocol: protocol, model: name, includeUsage: usage, stream: protocol == ui || stream}
+	native, _ := settings["native"].(bool)
+	f := format{protocol: protocol, native: native, model: name, includeUsage: usage, stream: protocol == ui || stream}
 	if protocol != response {
 		return f, nil
+	}
+	if v := settings["sampling"]; v != nil {
+		data, err := json.Marshal(v)
+		if err != nil {
+			return format{}, err
+		}
+		if err = json.Unmarshal(data, &f.sampling); err != nil {
+			return format{}, err
+		}
 	}
 	switch v := settings["response_metadata"].(type) {
 	case map[string]string:

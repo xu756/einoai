@@ -10,6 +10,10 @@ import (
 	"github.com/xu756/einoai/internal/sse"
 )
 
+// Chunk can be sent through adk.AgentOutput.CustomizedOutput for additional
+// UI parts such as source-url, file, data-*, approval and dynamic tool events.
+type Chunk = einoai.UIMessageChunk
+
 type toolState struct {
 	id        string
 	name      string
@@ -77,6 +81,12 @@ func writeEvent(w eventStreamWriter, state *streamState, ev *einoai.RunEvent) (b
 		data, _ := einoai.DecodeEventData[einoai.RunCreatedData](ev)
 		state.model = data.Model
 		return false, nil
+	case einoai.EventUIChunk:
+		data, ok := einoai.DecodeEventData[einoai.UIChunkData](ev)
+		if !ok {
+			return false, io.ErrUnexpectedEOF
+		}
+		return false, sse.Write(w.writer, w.flush, "", json.RawMessage(data.Data))
 	case einoai.EventTextStart:
 		data, _ := einoai.DecodeEventData[einoai.TextData](ev)
 		return false, w.writePart(ev.ID, map[string]any{"type": "text-start", "id": data.ID})
@@ -296,8 +306,8 @@ func normalizeFinishReason(reason string) string {
 		return "tool-calls"
 	case "content_filter", "content-filter":
 		return "content-filter"
-	case "error":
-		return "error"
+	case "error", "interrupted":
+		return reason
 	default:
 		return "other"
 	}

@@ -15,17 +15,31 @@ import (
 // Response contains public assistant text only. Server-side tools and native
 // reasoning stay in StreamResult.Output for the application.
 type Response struct {
-	ID                string             `json:"id"`
-	Object            string             `json:"object"`
-	CreatedAt         int64              `json:"created_at"`
-	Model             string             `json:"model"`
-	Status            string             `json:"status"`
-	Output            []Message          `json:"output"`
-	Usage             *Usage             `json:"usage"`
-	Error             *ResponseError     `json:"error"`
-	IncompleteDetails *IncompleteDetails `json:"incomplete_details"`
-	Metadata          map[string]string  `json:"metadata"`
-	Store             bool               `json:"store"`
+	ID                 string             `json:"id"`
+	Object             string             `json:"object"`
+	CreatedAt          int64              `json:"created_at"`
+	Model              string             `json:"model"`
+	Status             string             `json:"status"`
+	Output             []Message          `json:"output"`
+	Usage              *Usage             `json:"usage"`
+	Error              *ResponseError     `json:"error"`
+	IncompleteDetails  *IncompleteDetails `json:"incomplete_details"`
+	Metadata           map[string]string  `json:"metadata"`
+	Store              bool               `json:"store"`
+	AccessPrograms     any                `json:"access_programs"`
+	Background         bool               `json:"background"`
+	Instructions       *string            `json:"instructions"`
+	ParallelToolCalls  bool               `json:"parallel_tool_calls"`
+	ToolChoice         string             `json:"tool_choice"`
+	Tools              []any              `json:"tools"`
+	Temperature        *float64           `json:"temperature"`
+	TopP               *float64           `json:"top_p"`
+	MaxOutputTokens    *int               `json:"max_output_tokens"`
+	PreviousResponseID *string            `json:"previous_response_id"`
+	Reasoning          any                `json:"reasoning"`
+	Text               map[string]any     `json:"text"`
+	Truncation         string             `json:"truncation"`
+	TopLogprobs        int                `json:"top_logprobs"`
 }
 type ResponseError struct {
 	Code    string `json:"code"`
@@ -45,6 +59,7 @@ type OutputText struct {
 	Type        string `json:"type"`
 	Text        string `json:"text"`
 	Annotations []any  `json:"annotations"`
+	Logprobs    []any  `json:"logprobs"`
 }
 type Usage struct {
 	InputTokens        int `json:"input_tokens"`
@@ -107,7 +122,14 @@ func consume(ctx context.Context, req Request, stream einoai.EventStream, emit e
 			continue
 		}
 		if resp == nil {
-			resp = &Response{ID: "resp_" + ev.RunID, Object: "response", CreatedAt: ev.CreatedAt.Unix(), Model: req.Model, Status: "in_progress", Output: []Message{}, Metadata: req.Metadata}
+			resp = &Response{ID: "resp_" + ev.RunID, Object: "response", CreatedAt: ev.CreatedAt.Unix(), Model: req.Model, Status: "in_progress", Output: []Message{}, Metadata: req.Metadata,
+				Tools: []any{}, ToolChoice: "auto", ParallelToolCalls: true,
+				Temperature: req.Temperature, TopP: req.TopP, MaxOutputTokens: req.MaxOutputTokens,
+				Text: map[string]any{"format": map[string]any{"type": "text"}}, Truncation: "disabled",
+			}
+			if req.Instructions != "" {
+				resp.Instructions = &req.Instructions
+			}
 			if resp.Metadata == nil {
 				resp.Metadata = map[string]string{}
 			}
@@ -128,7 +150,7 @@ func consume(ctx context.Context, req Request, stream einoai.EventStream, emit e
 				if err := emit("response.output_item.added", map[string]any{"output_index": 0, "item": item}); err != nil {
 					return nil, result, err
 				}
-				part := OutputText{Type: "output_text", Annotations: []any{}}
+				part := OutputText{Type: "output_text", Annotations: []any{}, Logprobs: []any{}}
 				if err := emit("response.content_part.added", map[string]any{"item_id": item.ID, "output_index": 0, "content_index": 0, "part": part}); err != nil {
 					return nil, result, err
 				}

@@ -3,6 +3,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,9 +21,15 @@ import (
 	"github.com/xu756/einoai/responses"
 )
 
-// Config accepts one agent or a per-request Configure callback. Prefix is an
+// Config selects protocol endpoints or a local agent. Prefix is an
 // optional path such as /api. Model supplies the default model name.
 type Config struct {
+	// Each non-nil endpoint selects a native protocol worker for that
+	// route. A nil endpoint uses the configured Eino agent.
+	ChatCompletions *Endpoint
+	Responses       *Endpoint
+	UseChat         *Endpoint
+
 	Prefix       string
 	Model        string
 	Agent        adk.Agent
@@ -60,6 +67,7 @@ func New(svc einoai.ResumableService, cfg Config) http.Handler {
 		mux.HandleFunc("POST "+cfg.Prefix+path, func(w http.ResponseWriter, r *http.Request) { h.completion(w, r, protocol) })
 		mux.HandleFunc("DELETE "+cfg.Prefix+path, func(w http.ResponseWriter, r *http.Request) { h.stop(w, r, protocol) })
 	}
+	mux.HandleFunc("GET "+cfg.Prefix+"/usechat/completions/{session}/stream", h.session(h.reconnectUI))
 	session := cfg.Prefix + "/sessions/{session}"
 	mux.HandleFunc("GET "+session, h.session(h.current))
 	mux.HandleFunc("POST "+session, h.session(h.resume))
@@ -80,7 +88,17 @@ func (h handler) completion(w http.ResponseWriter, r *http.Request, protocol str
 		invalid(w, err)
 		return
 	}
-	in, err := decode(protocol, r.Body, h.config.Model)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		invalid(w, err)
+		return
+	}
+	var in input
+	if ep := h.config.endpoint(protocol); ep != nil {
+		in, err = decodeNative(protocol, body, h.config.Model, *ep)
+	} else {
+		in, err = decode(protocol, bytes.NewReader(body), h.config.Model)
+	}
 	empty := err == io.EOF
 	if err != nil && !empty {
 		invalid(w, err)
@@ -120,7 +138,14 @@ func (h handler) completion(w http.ResponseWriter, r *http.Request, protocol str
 		Agent: h.config.Agent, AgenticAgent: h.config.AgenticAgent,
 		Metadata: in.settings(),
 	}
+	if in.runner != nil {
+		req.Agent, req.AgenticAgent, req.Protocol = nil, nil, in.runner
+	}
 	if h.config.Configure != nil {
+		// Provide a fresh reader without letting application hooks rewrite the
+		// validated provider request or the request used for session routing.
+		r = r.WithContext(r.Context())
+		r.Body = io.NopCloser(bytes.NewReader(body))
 		if err := h.config.Configure(r, &req); err != nil {
 			invalid(w, err)
 			return
@@ -129,6 +154,8 @@ func (h handler) completion(w http.ResponseWriter, r *http.Request, protocol str
 		metadata := make(map[string]any, len(req.Metadata)+4)
 		maps.Copy(metadata, req.Metadata)
 		delete(metadata, "response_metadata")
+		delete(metadata, "native")
+		delete(metadata, "sampling")
 		maps.Copy(metadata, in.settings())
 		req.Metadata = metadata
 	}
@@ -157,6 +184,10 @@ func (h handler) headers(w http.ResponseWriter, run *einoai.RunInfo) {
 func (h handler) render(w http.ResponseWriter, r *http.Request, run *einoai.RunInfo, f format, after int64, raw einoai.EventStream) {
 	ctx := r.Context()
 	defer raw.Close()
+	if f.native {
+		renderNative(w, r, f, after, raw)
+		return
+	}
 	events := clientStream{EventStream: raw, protocol: f.protocol}
 	if !f.stream {
 		// An old pause in the replay may already have been answered. Only
@@ -171,6 +202,11 @@ func (h handler) render(w http.ResponseWriter, r *http.Request, run *einoai.RunI
 		StreamOptions: &openai.StreamOptions{IncludeUsage: f.includeUsage},
 	}
 	resp := responses.Request{Model: f.model, Stream: f.stream, Metadata: f.metadata}
+	if f.sampling != nil {
+		resp.Temperature = f.sampling.Temperature
+		resp.TopP = f.sampling.TopP
+		resp.MaxOutputTokens = f.sampling.MaxOutputTokens
+	}
 	if !f.stream {
 		var err error
 		var body any
@@ -247,7 +283,7 @@ func writeError(w http.ResponseWriter, status int, err error) {
 	if status >= 500 {
 		kind = "server_error"
 	}
-	writeJSON(w, status, map[string]any{"error": map[string]any{"type": kind, "message": err.Error()}})
+	writeJSON(w, status, map[string]any{"error": map[string]any{"type": kind, "message": err.Error(), "param": nil, "code": nil}})
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

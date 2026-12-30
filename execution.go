@@ -9,6 +9,9 @@ import (
 )
 
 func (s *service) runAgent(ctx context.Context, b *runEventBuilder, req CreateRunRequest) error {
+	if req.Protocol != nil {
+		return b.runProtocol(ctx, req)
+	}
 	if req.AgenticAgent != nil {
 		messages, err := agenticInput(req.Messages)
 		if err != nil {
@@ -37,6 +40,13 @@ func runTyped[M adk.MessageType](ctx context.Context, s *service, b *runEventBui
 			}
 			if event.Err != nil {
 				return event.Err
+			}
+			if event.Output != nil {
+				if chunk, ok := event.Output.CustomizedOutput.(UIMessageChunk); ok {
+					if err := b.writeUIChunk(ctx, chunk); err != nil {
+						return err
+					}
+				}
 			}
 			if event.Output != nil && event.Output.MessageOutput != nil {
 				if err := consumeMessage(ctx, event.Output.MessageOutput, write); err != nil {
