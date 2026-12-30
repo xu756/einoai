@@ -2,15 +2,17 @@
 
 示例服务的前缀是 `/api`。**发消息、刷新恢复和继续阅读都用原来的 POST 地址。** 页面只需从路由或业务数据中拿到会话 ID。原请求体、运行 ID 和 SSE 帧号都可以丢失。
 
-## 按协议选择执行方式
+## 统一的 Eino 执行流程
 
-| 入口 | 原生配置 | 留空时 |
+每次生成都会调用 `CreateRun` 和 Eino ADK Runner。每个入口只负责把请求转换为 Eino 消息和模型选项，再把同一套运行事件编码为对应协议。重连订阅已有事件，完成后的历史回退直接读取结果，两者都不会再次执行 Agent。
+
+| 客户端 | 输入 | 输出 |
 | --- | --- | --- |
-| Chat Completions | `cfg.ChatCompletions` | ADK 生成单个文本候选 |
-| Responses | `cfg.Responses` | ADK 生成无状态 Response |
-| AI SDK UI | `cfg.UseChat` | ADK 输出 UI Message Stream v1，支持工具暂停 |
+| AI SDK 默认 transport | `id`、`messages[].parts`、`trigger`、`messageId` | UI Message Stream v1，包含工具、补充 UI 部件和可选的 `data-interrupt` |
+| Chat Completions | `messages`、`tools`、`response_format` 等 | `chat.completion` 或带 `delta` 的 chunk，以 `[DONE]` 结束 |
+| Responses | `input`、`instructions`、`tools`、`text.format` 等 | `response` 对象或具名事件，包含 `sequence_number` 和终态 Response |
 
-`cfg.UseOpenAI("https://api.openai.com/v1", key)` 一次配置前两项。单独配置时传 `&httpapi.Endpoint{URL: 完整地址, APIKey: 服务端密钥}`。原生请求在同一个后台 worker 中执行，应用的 `Authorize`、`Configure`、运行钩子、Redis、停止和断线续读都有效。原生入口直接调用协议上游，不执行本地 ADK 工具或人工确认。必须由 ADK 审批的入口请保留 Agent 路由。
+只需配置 `httpapi.Config{Agent: agent}` 或 `httpapi.Config{AgenticAgent: typedAgent}`。示例的 `OPENAI_PROTOCOL` 仅决定创建哪个 Eino 模型。客户端可在同一个部署上选用任一入口。业务可在 `Configure` 中读取原始请求，修改 `req.Messages`、`req.RunOptions` 或设置钩子。
 
 客户端仅需设置 SDK 的服务地址以及**业务身份凭据**。使用 OpenAI JavaScript SDK 时，普通调用可以这样写。
 
@@ -36,9 +38,13 @@ for await (const event of stream) {
 }
 ```
 
-`X-Session-ID` 可选，指定它就能在刷新时定位该轮。会话 ID 只控制本包的执行与重放，OpenAI 的 `previous_response_id` 和 `conversation` 由原生上游处理。请求中省略模型时，可使用服务端默认模型。使用托管提示词或已有上下文时保留上游的模型选择。原生请求的模型参数及工具组合由上游验证，支持的字段和事件可随上游扩展。
+`X-Session-ID` 可选，只用于定位本包的执行与回放。仅当 Eino Responses 模型支持时才使用 `previous_response_id`。多租户共用上游账户时，在 `Configure` 中校验模型、函数、文件和前序响应的归属。客户端传入的工具定义只提供模型参数描述，可执行函数及审批策略由项目自己的 ADK Agent 管理。
 
-原生模式只向配置好的地址发送 POST，不复制客户端的 Authorization、Cookie、会话头或查询串，也不跟随重定向。配置 `Endpoint.Transport` 可接入自己的认证和网络策略。多租户共用提供商密钥时，业务需要在 `Configure` 中校验模型、工具、文件、会话和前序响应等资源的归属。此时 `r.Body` 可读取原始请求。调整 `req.Messages` 只影响 Eino 投影，不能改写原生请求。提供商返回的有效请求错误保留状态和错误对象，密钥验证错误与内部故障会脱敏。
+### 参数和能力边界
+
+- 两个 OpenAI 入口均支持单个候选、采样参数、函数工具和文本结构化输出。Chat 的 `response_format` 与 Responses 的 `text.format` 会转换成相应 Eino 模型选项。服务端已执行的工具、原始思考和中断状态不会混入 OpenAI 成功正文。为区分服务端已执行的调用，客户端工具参数分片在 ADK 确认最终调用后发出。
+- Eino 的 Chat 模型支持停止词、频率和存在惩罚、`seed`、`logit_bias` 等。使用 typed Responses 模型时，Responses 入口还支持 `store:true` 和 `previous_response_id`。模型返回的 ID 保存在 `RunResult.ModelResponseID`。应用生成的本地 ID 不能充当上游存储 ID。模型实际支持的选项由具体 Eino 适配器决定。
+- `n>1`、`background:true`、`logprobs:true`、OpenAI 托管工具等超出当前映射范围，返回 HTTP 400 和 `error.type=invalid_request_error`。本包提供三个生成入口，不提供上游账户的完整资源管理 API。完整列表见 [Chat](../openai/README.md) 和 [Responses](../responses/README.md)。
 
 ### AI SDK 默认重连
 
@@ -90,7 +96,7 @@ if (response.status === 404) {
 | 空 POST，带 `X-Session-ID`，任务已结束 | 返回最近一轮结果，Redis 未命中时调用 `LoadLatest` |
 | 空 POST，没有 ID 或没有可恢复记录 | 缺 ID 返回 400，查无记录返回 404。两种情况都不调用模型 |
 
-ADK 模式每次生成仍应提供所需的完整历史。会话 ID 用于定位一次执行，不会自动把数据库历史拼入模型输入。回复只含助手的输出。原问题和更早的对话由业务历史负责恢复。数据库可能已经包含当前助手消息，前端应按响应头 `X-Run-ID` 更新同一条消息，避免重复追加。
+通常每次生成都应提供所需的完整历史。会话 ID 不会自动把数据库历史拼入模型输入。原问题和更早的对话由业务历史恢复。前端可按响应头 `X-Run-ID` 更新同一条助手消息，避免重复追加。
 
 ## 格式选择
 
@@ -100,7 +106,7 @@ ADK 模式每次生成仍应提供所需的完整历史。会话 ID 用于定位
 | `/api/v1/chat/completions` | 省略 `stream` 返回 Chat Completion JSON，`stream:true` 返回 SSE | 默认沿用原格式 |
 | `/api/v1/responses` | 省略 `stream` 返回 Response JSON，`stream:true` 返回 SSE | 默认沿用原格式 |
 
-Chat 和 Responses 空 POST 时可用 `Accept: application/json` 或 `Accept: text/event-stream` 显式选择。请求 JSON 时会等待执行结束，已结束的流也能按 SSE 重放。Chat 和 UI 流以 `[DONE]` 结尾，Responses 使用具名终态事件。原生模式默认保留上游原始 JSON 或每条 SSE 的事件名和负载，仅为传输分配新的数字帧号。显式要求切换格式时会转换已保存的结果，例如将 Responses 终态中的 `response` 提取为 JSON。由 JSON 生成的流无法还原原始分词和工具执行过程。需要精确重放请沿用原格式。恢复必须使用原协议，避免把服务端工具和推理事件暴露给其他入口。
+Chat 和 Responses 空 POST 时可用 `Accept: application/json` 或 `Accept: text/event-stream` 显式选择格式。请求 JSON 时会等待执行结束，已结束的流也能按 SSE 重放。Chat 和 UI 流以 `[DONE]` 结尾，Responses 使用具名终态事件。恢复必须使用原协议，避免其他入口读到 UI 工具或推理事件。
 
 ```sh
 base=http://localhost:8080/api
@@ -126,8 +132,8 @@ curl -i -X POST "$base/v1/responses" -H 'X-Session-ID: demo' -H 'Accept: applica
 
 - 页面还保留前半段时，可选传 `Last-Event-ID`，从下一帧开始接收 SSE。帧号从 0 开始，只在解析完一个完整帧后记录。建议同时携带 `X-Run-ID` 防止误用另一轮的游标。两个头任意一个存在时只恢复，不创建任务。指定的运行 ID 必须仍是该会话当前或最近的一轮。
 - 页面内容已丢失时，省略帧号，清空当前助手气泡再从头渲染。HTTP 帧号与 Go 的 `SubscribeRequest.AfterEventID` 使用的 Redis Stream ID 不同。
-- Redis 保留原始事件，重放成本随已生成的事件数增长。Redis 未命中时，`Config.LoadLatest(ctx, sessionID)` 应返回该会话最后一条已完成的 `*einoai.RunResult`，无记录返回 `nil, nil`。保存 `Run`（含原始 `Metadata`、ID、时间和状态）、`Output`、`Usage` 和 `FinishReason`，同时保留非空的 `Frames` 与 `UIChunks`。无需回传 `Input` 或整段 `Messages`。原生帧可能包含工具输出、文件、指令和上游生成的推理数据，请按业务隐私与保留策略管理。
-- 原生 `Frames` 保存了准确边界，数据库重放也接受旧帧号。只保留消息的 ADK 快照会重新分片，带旧帧号时返回 409，请去掉帧号重读。Redis 连接故障返回 500，不会把服务故障当成缓存未命中。
+- Redis 保留 Eino 运行事件，重放成本随已生成的事件数增长。Redis 未命中时，`Config.LoadLatest(ctx, sessionID)` 返回最近完成的 `*einoai.RunResult`，没有记录则返回 `nil, nil`。保存 `Run`（含原始 `Metadata`）、`Output`、`Usage`、`FinishReason`，以及存在时的 `UIChunks` 和 `ModelResponseID`。无需回传 `Input` 或整段 `Messages`。内部输出、工具定义和 UI 事件可能包含业务数据，请按权限管理。
+- 数据库里的完整消息不保留原始 token 边界。带旧帧号时返回 409，去掉 `Last-Event-ID` 即可完整重读。Redis 故障返回 500，不会被当成缓存未命中。
 
 ## 停止、删除与人工确认
 
@@ -147,8 +153,6 @@ curl -X DELETE "$base/sessions/demo"
 ```
 
 停止和删除都先清理 Redis，成功后同步调用主项目配置的 `AfterStop(ctx, sessionID, runID)` 或 `AfterDelete(ctx, sessionID)`。未配置时仅清理 Redis。回调失败返回 500，Redis 不会自动回滚。业务操作应幂等，并为失败准备重试或补偿。已停止的一轮不会再次触发保存历史的终态回调。仅关闭浏览器连接会保留任务。
-
-原生模式结束的是这次 HTTP 调用。若上游接受 `background:true` 并返回排队结果，回放会读到该结果。查询、取消上游后台任务及删除托管资源需要调用上游自己的接口。
 
 ADK 需要人工确认时，AI SDK 收到 `data-interrupt`，OpenAI 流保持连接。同步 Chat 和 Responses 返回 409 和 `error.code = "run_interrupted"`。通过状态接口读取 `run.interrupt.id` 及 `run.interrupt.targets`，再提交答案。
 

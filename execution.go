@@ -9,9 +9,6 @@ import (
 )
 
 func (s *service) runAgent(ctx context.Context, b *runEventBuilder, req CreateRunRequest) error {
-	if req.Protocol != nil {
-		return b.runProtocol(ctx, req)
-	}
 	if req.AgenticAgent != nil {
 		messages, err := agenticInput(req.Messages)
 		if err != nil {

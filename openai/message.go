@@ -159,6 +159,9 @@ func textContent(text string) json.RawMessage {
 
 func contentToSchema(message ChatMessage) (string, []schema.MessageInputPart, error) {
 	if len(message.Content) == 0 || string(message.Content) == "null" {
+		if message.Role == "assistant" && message.Refusal != nil {
+			return *message.Refusal, nil, nil
+		}
 		if message.Role == "assistant" && len(message.ToolCalls) > 0 {
 			return "", nil, nil
 		}

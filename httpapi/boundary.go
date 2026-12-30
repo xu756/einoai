@@ -21,6 +21,7 @@ func writeRun(w http.ResponseWriter, status int, run *einoai.RunInfo) {
 		copyRun.Metadata = nil
 		if f, err := savedFormat(run.Metadata); err == nil {
 			copyRun.Metadata = f.settings()
+			delete(copyRun.Metadata, "wire_options")
 		}
 		if run.Error != "" {
 			copyRun.Error = errRunFailed.Error()

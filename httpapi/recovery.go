@@ -35,7 +35,7 @@ func (h handler) recoverTurn(w http.ResponseWriter, r *http.Request, sid, protoc
 				failure(w, errRunFailed)
 				return
 			}
-			if after >= 0 && len(saved.Frames) == 0 {
+			if after >= 0 {
 				// A snapshot stores messages, not the original token boundaries.
 				writeError(w, http.StatusConflict, errors.New("original stream expired, retry without Last-Event-ID"))
 				return
@@ -67,15 +67,6 @@ func (h handler) attach(w http.ResponseWriter, r *http.Request, run *einoai.RunI
 	}
 	var events einoai.EventStream
 	if saved != nil {
-		if f.native && len(saved.Frames) == 0 {
-			// Older storage implementations may only have saved assistant text.
-			// Never pretend a tool-only response had an empty text result.
-			if len(saved.Output) == 0 || einoai.IsToolStep(saved.FinishReason) {
-				failure(w, errRunFailed)
-				return
-			}
-			f.native = false
-		}
 		events, err = einoai.ReplayResult(r.Context(), saved)
 	} else {
 		events, err = h.svc.SubscribeEvents(r.Context(), einoai.SubscribeRequest{SessionID: run.SessionID, RunID: run.RunID})

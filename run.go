@@ -45,9 +45,9 @@ type CreateRunRequest struct {
 	Agent     adk.Agent
 	// AgenticAgent accepts Eino’s typed agent instead of Agent.
 	AgenticAgent adk.TypedAgent[*schema.AgenticMessage]
-	Protocol     ProtocolRunner
-	RunOptions   []adk.AgentRunOption
-	Metadata     map[string]any
+
+	RunOptions []adk.AgentRunOption
+	Metadata   map[string]any
 	// OnStarted runs once for the worker that acquired this session, before
 	// invoking the agent. An error fails the turn without calling the model.
 	OnStarted    func(context.Context, *RunInfo, []*schema.Message) error
@@ -63,10 +63,10 @@ type RunResult struct {
 	Messages     []*schema.Message
 	Usage        *schema.TokenUsage
 	FinishReason string
+	// ModelResponseID preserves the ID reported by an Eino Responses model.
+	ModelResponseID string `json:",omitempty"`
 	// UIChunks retains supplemental UI parts when replaying ADK output.
 	UIChunks []UIChunkData `json:",omitempty"`
-	// Frames carries the complete native response for lossless replay.
-	Frames []ProtocolFrame `json:",omitempty"`
 }
 
 // OnRunCompleted receives a successfully completed run and its complete messages.

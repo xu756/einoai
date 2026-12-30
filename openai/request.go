@@ -27,6 +27,9 @@ type ChatCompletionsRequest struct {
 	PresencePenalty     *float64          `json:"presence_penalty,omitempty"`
 	FrequencyPenalty    *float64          `json:"frequency_penalty,omitempty"`
 	LogitBias           map[string]int    `json:"logit_bias,omitempty"`
+	ReasoningEffort     string            `json:"reasoning_effort,omitempty"`
+	Seed                *int64            `json:"seed,omitempty"`
+	Store               bool              `json:"store,omitempty"`
 	User                string            `json:"user,omitempty"`
 	ResponseFormat      json.RawMessage   `json:"response_format,omitempty"`
 	Tools               []Tool            `json:"tools,omitempty"`
@@ -37,17 +40,20 @@ type ChatCompletionsRequest struct {
 
 // StreamOptions is an OpenAI-compatible stream_options object.
 type StreamOptions struct {
-	IncludeUsage bool `json:"include_usage,omitempty"`
+	IncludeObfuscation *bool `json:"include_obfuscation,omitempty"`
+	IncludeUsage       bool  `json:"include_usage,omitempty"`
 }
 
 // ChatMessage is an OpenAI-compatible chat message.
 type ChatMessage struct {
-	Role             string          `json:"role"`
-	Content          json.RawMessage `json:"content"`
-	Name             string          `json:"name,omitempty"`
-	ReasoningContent string          `json:"reasoning_content,omitempty"`
-	ToolCallID       string          `json:"tool_call_id,omitempty"`
-	ToolCalls        []ToolCall      `json:"tool_calls,omitempty"`
+	Role             string            `json:"role"`
+	Content          json.RawMessage   `json:"content"`
+	Name             string            `json:"name,omitempty"`
+	ReasoningContent string            `json:"reasoning_content,omitempty"`
+	Refusal          *string           `json:"refusal,omitempty"`
+	Annotations      []json.RawMessage `json:"annotations,omitempty"`
+	ToolCallID       string            `json:"tool_call_id,omitempty"`
+	ToolCalls        []ToolCall        `json:"tool_calls,omitempty"`
 }
 
 // Tool is an OpenAI-compatible tool definition.
@@ -73,7 +79,7 @@ type FunctionCall struct {
 // DecodeChatCompletionsRequest decodes an OpenAI chat completions body.
 func DecodeChatCompletionsRequest(body io.Reader) (ChatCompletionsRequest, error) {
 	var req ChatCompletionsRequest
-	if err := jsonbody.Decode(body, &req, false); err != nil {
+	if err := jsonbody.Decode(body, &req, true); err != nil {
 		return req, err
 	}
 	if len(req.Messages) == 0 {

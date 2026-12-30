@@ -7,6 +7,7 @@ require (
 	github.com/cloudwego/eino v0.9.24
 	github.com/cloudwego/eino-ext/components/model/agenticopenai v0.2.5
 	github.com/cloudwego/eino-ext/components/model/openai v0.1.13
+	github.com/eino-contrib/jsonschema v1.0.3
 	github.com/joho/godotenv v1.5.1
 	github.com/openai/openai-go/v3 v3.44.0
 	github.com/redis/go-redis/v9 v9.20.0
@@ -25,7 +26,6 @@ require (
 	github.com/cloudwego/eino-ext/libs/acl/openai v0.1.18-0.20260924031408-10df7cac3f6d // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
-	github.com/eino-contrib/jsonschema v1.0.3 // indirect
 	github.com/evanphx/json-patch v0.5.2 // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect

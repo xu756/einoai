@@ -21,15 +21,9 @@ import (
 	"github.com/xu756/einoai/responses"
 )
 
-// Config selects protocol endpoints or a local agent. Prefix is an
+// Config selects one Eino agent, optionally per request. Prefix is an
 // optional path such as /api. Model supplies the default model name.
 type Config struct {
-	// Each non-nil endpoint selects a native protocol worker for that
-	// route. A nil endpoint uses the configured Eino agent.
-	ChatCompletions *Endpoint
-	Responses       *Endpoint
-	UseChat         *Endpoint
-
 	Prefix       string
 	Model        string
 	Agent        adk.Agent
@@ -93,12 +87,7 @@ func (h handler) completion(w http.ResponseWriter, r *http.Request, protocol str
 		invalid(w, err)
 		return
 	}
-	var in input
-	if ep := h.config.endpoint(protocol); ep != nil {
-		in, err = decodeNative(protocol, body, h.config.Model, *ep)
-	} else {
-		in, err = decode(protocol, bytes.NewReader(body), h.config.Model)
-	}
+	in, err := decode(protocol, bytes.NewReader(body), h.config.Model)
 	empty := err == io.EOF
 	if err != nil && !empty {
 		invalid(w, err)
@@ -138,12 +127,8 @@ func (h handler) completion(w http.ResponseWriter, r *http.Request, protocol str
 		Agent: h.config.Agent, AgenticAgent: h.config.AgenticAgent,
 		Metadata: in.settings(),
 	}
-	if in.runner != nil {
-		req.Agent, req.AgenticAgent, req.Protocol = nil, nil, in.runner
-	}
 	if h.config.Configure != nil {
-		// Provide a fresh reader without letting application hooks rewrite the
-		// validated provider request or the request used for session routing.
+		// Configure can inspect the original body and customize the Eino run.
 		r = r.WithContext(r.Context())
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		if err := h.config.Configure(r, &req); err != nil {
@@ -154,12 +139,20 @@ func (h handler) completion(w http.ResponseWriter, r *http.Request, protocol str
 		metadata := make(map[string]any, len(req.Metadata)+4)
 		maps.Copy(metadata, req.Metadata)
 		delete(metadata, "response_metadata")
-		delete(metadata, "native")
+		delete(metadata, "wire_options")
 		delete(metadata, "sampling")
 		maps.Copy(metadata, in.settings())
 		req.Metadata = metadata
 	}
 	if req.SessionID != sid && !h.authorize(w, r, req.SessionID) {
+		return
+	}
+	if in.typedOnly && req.AgenticAgent == nil {
+		invalid(w, errors.New("store, previous_response_id and reasoning.summary require an Eino Responses model"))
+		return
+	}
+	if in.chatOnly && req.AgenticAgent != nil {
+		invalid(w, errors.New("the selected Eino Responses model does not support these Chat options"))
 		return
 	}
 	run, err := h.svc.CreateRun(r.Context(), req)
@@ -184,10 +177,6 @@ func (h handler) headers(w http.ResponseWriter, run *einoai.RunInfo) {
 func (h handler) render(w http.ResponseWriter, r *http.Request, run *einoai.RunInfo, f format, after int64, raw einoai.EventStream) {
 	ctx := r.Context()
 	defer raw.Close()
-	if f.native {
-		renderNative(w, r, f, after, raw)
-		return
-	}
 	events := clientStream{EventStream: raw, protocol: f.protocol}
 	if !f.stream {
 		// An old pause in the replay may already have been answered. Only
@@ -202,6 +191,7 @@ func (h handler) render(w http.ResponseWriter, r *http.Request, run *einoai.RunI
 		StreamOptions: &openai.StreamOptions{IncludeUsage: f.includeUsage},
 	}
 	resp := responses.Request{Model: f.model, Stream: f.stream, Metadata: f.metadata}
+	f.wire.apply(&cc, &resp)
 	if f.sampling != nil {
 		resp.Temperature = f.sampling.Temperature
 		resp.TopP = f.sampling.TopP

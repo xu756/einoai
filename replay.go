@@ -23,7 +23,7 @@ type resultStream struct {
 
 // ReplayResult rebuilds a completed turn from the Run and Output saved by a
 // completion hook. It never emits Input or the full Messages history. A stored
-// message can span several deltas. Only native Frames retain exact offsets.
+// message can span several original deltas, so frame offsets do not carry over.
 func ReplayResult(ctx context.Context, result *RunResult) (EventStream, error) {
 	if result == nil || result.Run == nil || result.Run.Status != RunStatusCompleted ||
 		result.Run.SessionID == "" || result.Run.RunID == "" || result.Run.CreatedAt.IsZero() {
@@ -33,14 +33,7 @@ func ReplayResult(ctx context.Context, result *RunResult) (EventStream, error) {
 	switch reason {
 	case "":
 		reason = "stop"
-	case "tool_calls", "tool-calls":
-		if len(result.Frames) == 0 {
-			return nil, errors.New("incomplete agent tool step")
-		}
-		// EventFinish marks the run boundary. The actual finish_reason is
-		// contained in the provider payload, including terminal client calls.
-		reason = "stop"
-	case "error", "failed", "cancelled", "canceled":
+	case "error", "failed", "cancelled", "canceled", "tool_calls", "tool-calls":
 		return nil, errors.New("invalid completed run finish reason")
 	}
 	run := result.Run
@@ -49,16 +42,10 @@ func ReplayResult(ctx context.Context, result *RunResult) (EventStream, error) {
 	if _, err := stream.appendEvent(ctx, run.SessionID, run.RunID, EventRunCreated, RunCreatedData{Model: model}); err != nil {
 		return nil, err
 	}
-	if len(result.Frames) > 0 {
-		for i, frame := range result.Frames {
-			if frame.Terminal != (i == len(result.Frames)-1) {
-				return nil, errors.New("invalid saved protocol stream")
-			}
-			if _, err := stream.appendEvent(ctx, run.SessionID, run.RunID, EventProtocol, frame); err != nil {
-				return nil, err
-			}
+	if result.ModelResponseID != "" {
+		if _, err := stream.appendEvent(ctx, run.SessionID, run.RunID, EventModelResponse, ModelResponseData{ID: result.ModelResponseID}); err != nil {
+			return nil, err
 		}
-		return stream, stream.appendFinish(ctx, run.SessionID, run.RunID, reason, result.Usage, result.Output)
 	}
 	b := newRunEventBuilder(stream, run.SessionID, run.RunID)
 	chunks := result.UIChunks

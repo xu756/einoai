@@ -12,8 +12,9 @@ import (
 type EventType string
 
 const (
-	EventUIChunk        EventType = "ui_chunk"
-	EventProtocol       EventType = "protocol"
+	EventModelResponse EventType = "model_response"
+	EventUIChunk       EventType = "ui_chunk"
+
 	EventRunCreated     EventType = "run_created"
 	EventRunStarted     EventType = "run_started"
 	EventTextStart      EventType = "text_start"
@@ -43,6 +44,11 @@ type RunEvent struct {
 type EventStream interface {
 	Next(ctx context.Context) (*RunEvent, error)
 	Close() error
+}
+
+// ModelResponseData identifies a response stored by an Eino Responses model.
+type ModelResponseData struct {
+	ID string `json:"id"`
 }
 
 // RunCreatedData carries stable settings for protocol replay.

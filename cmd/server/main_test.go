@@ -40,6 +40,17 @@ func TestSDKRoundTrip(t *testing.T) {
 				if req["stream"] != true || req["model"] != wantModel || !strings.Contains(string(body), "hello") {
 					t.Errorf("unexpected upstream request %s %s", r.URL, body)
 				}
+				if strings.Contains(string(body), "format hello") {
+					if protocol == "chat" {
+						if !strings.Contains(string(body), `"response_format"`) || !strings.Contains(string(body), `"json_schema":{`) || !strings.Contains(string(body), `"reasoning_effort":"low"`) {
+							t.Errorf("invalid Chat options %s", body)
+						}
+					} else {
+						if !strings.Contains(string(body), `"text":{"format":`) || strings.Contains(string(body), `"json_schema":{`) || !strings.Contains(string(body), `"effort":"low"`) {
+							t.Errorf("invalid Responses options %s", body)
+						}
+					}
+				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				if protocol == "chat" {
 					if r.URL.Path != "/v1/chat/completions" {
@@ -55,7 +66,7 @@ func TestSDKRoundTrip(t *testing.T) {
 					}
 					return
 				}
-				if r.URL.Path != "/v1/responses" || req["store"] != false || req["max_output_tokens"] != float64(60) {
+				if r.URL.Path != "/v1/responses" || req["store"] != false || (!strings.Contains(string(body), "UI hello") && req["max_output_tokens"] != float64(60)) {
 					t.Errorf("unexpected Responses request: %s %s", r.URL, body)
 				}
 				writeResponse(w)
@@ -65,7 +76,7 @@ func TestSDKRoundTrip(t *testing.T) {
 			t.Setenv("OPENAI_BASE_URL", upstream.URL+"/v1")
 			t.Setenv("MODEL_NAME", "default")
 			t.Setenv("OPENAI_PROTOCOL", protocol)
-			t.Setenv("OPENAI_MODE", "agent")
+
 			t.Setenv("ENABLE_CONFIRM_TOOL", "false")
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
@@ -80,6 +91,31 @@ func TestSDKRoundTrip(t *testing.T) {
 			server := httptest.NewServer(httpapi.New(einoai.NewService(db), cfg))
 			defer server.Close()
 			client := openai.NewClient(option.WithAPIKey("test"), option.WithBaseURL(server.URL+"/api/v1"), option.WithMaxRetries(0))
+			// One configured Eino model serves all three endpoints. Even the UI
+			// route must hit the selected adapter, with server-side model options.
+			ui, err := server.Client().Post(server.URL+"/api/usechat/completions", "application/json", strings.NewReader(`{"id":"test-ui","model":"requested","messages":[{"role":"user","parts":[{"type":"text","text":"UI hello"}]}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			uiData, err := io.ReadAll(ui.Body)
+			ui.Body.Close()
+			if err != nil || ui.StatusCode != 200 || !strings.Contains(string(uiData), `"delta":"answer"`) || !strings.Contains(string(uiData), "[DONE]") {
+				t.Fatalf("UI %d %v %s", ui.StatusCode, err, uiData)
+			}
+			for path, body := range map[string]string{
+				"/v1/chat/completions": `{"model":"requested","max_completion_tokens":60,"messages":[{"role":"user","content":"format hello"}],"reasoning_effort":"low","response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object"}}}}`,
+				"/v1/responses":        `{"model":"requested","max_output_tokens":60,"input":"format hello","reasoning":{"effort":"low"},"text":{"format":{"type":"json_schema","name":"answer","schema":{"type":"object"}}}}`,
+			} {
+				r, err := server.Client().Post(server.URL+"/api"+path, "application/json", strings.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := io.ReadAll(r.Body)
+				r.Body.Close()
+				if err != nil || r.StatusCode != 200 || !strings.Contains(string(data), "answer") {
+					t.Fatalf("structured output %s: %v %d %s", path, err, r.StatusCode, data)
+				}
+			}
 			chatParams := openai.ChatCompletionNewParams{
 				Model:               "requested",
 				Messages:            []openai.ChatCompletionMessageParamUnion{openai.UserMessage("hello")},
@@ -224,7 +260,7 @@ data: [DONE]
 			t.Setenv("OPENAI_BASE_URL", upstream.URL+"/v1")
 			t.Setenv("MODEL_NAME", "test")
 			t.Setenv("OPENAI_PROTOCOL", protocol)
-			t.Setenv("OPENAI_MODE", "agent")
+
 			t.Setenv("ENABLE_CONFIRM_TOOL", "true")
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
@@ -280,35 +316,5 @@ data: [DONE]
 				}
 			}
 		})
-	}
-}
-
-func TestBackendPolicy(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "example")
-	t.Setenv("OPENAI_PROTOCOL", "chat")
-	t.Setenv("MODEL_NAME", "test")
-	t.Setenv("OPENAI_BASE_URL", "https://example.org/v1/")
-	for _, tc := range []struct {
-		mode, confirm   string
-		native, invalid bool
-	}{
-		{"", "false", true, false}, {"agent", "false", false, false}, {"native", "false", true, false},
-		{"auto", "true", false, false}, {"native", "true", false, true}, {"unknown", "false", false, true},
-	} {
-		t.Setenv("OPENAI_MODE", tc.mode)
-		t.Setenv("ENABLE_CONFIRM_TOOL", tc.confirm)
-		cfg, err := serverConfig(t.Context())
-		if (err != nil) != tc.invalid {
-			t.Fatalf("%v: %v", tc, err)
-		}
-		if tc.invalid {
-			continue
-		}
-		if (cfg.ChatCompletions != nil) != tc.native || (cfg.Responses != nil) != tc.native || cfg.UseChat != nil || cfg.Agent == nil {
-			t.Fatalf("bad routing for %v", tc)
-		}
-		if tc.native && (cfg.ChatCompletions.URL != "https://example.org/v1/chat/completions" || cfg.Responses.URL != "https://example.org/v1/responses") {
-			t.Fatal("invalid endpoint")
-		}
 	}
 }

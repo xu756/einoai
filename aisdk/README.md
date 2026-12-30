@@ -14,7 +14,7 @@ gen.Send(&adk.AgentEvent{Output: &adk.AgentOutput{
 }})
 ```
 
-已有实现完整 UI Message Stream 的服务可以设置 `cfg.UseChat = &httpapi.Endpoint{URL: uiURL}`。这样会保留该服务的原生正文及全部 UI 流事件，仍由本包管理订阅和重放。
+useChat 与两个 OpenAI 入口共用 ADK Runner，使用同一个 Agent、审批逻辑和运行钩子。
 
 自行编写 handler 时，先调用 `DecodeCreateRunRequest` 和 `ToSchemaMessages`，将消息传给 `svc.CreateRun`，再订阅原始事件。以下代码使用已打开的 `stream`。
 

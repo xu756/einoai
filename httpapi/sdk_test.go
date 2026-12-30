@@ -14,7 +14,10 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/cloudwego/eino-ext/components/model/agenticopenai"
+	chatmodel "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/schema"
 	"github.com/redis/go-redis/v9"
 	"github.com/xu756/einoai"
 	"github.com/xu756/einoai/aisdk"
@@ -26,6 +29,40 @@ import (
 const toolRequest = `{"model":"example","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"Hi"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"tool_choice":"auto","parallel_tool_calls":false}`
 const responseRequest = `{"model":"example","input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}],"previous_response_id":"resp_prev","reasoning":{"effort":"low","summary":"auto"},"store":true,"text":{"format":{"type":"json_object"}},"stream":true}`
 
+// Both model clients below are Eino models. Configure selects an agent for
+// this fixture so both adapters can be exercised against one local upstream.
+func sdkAgents(t *testing.T) httpapi.Config {
+	t.Helper()
+	base := sdkProvider(t).URL + "/v1"
+	ctx := t.Context()
+	chat, err := chatmodel.NewChatModel(ctx, &chatmodel.ChatModelConfig{BaseURL: base, APIKey: "private-provider-key", Model: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{Name: "chat", Model: chat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := agenticopenai.NewResponsesModel(ctx, &agenticopenai.ResponsesConfig{BaseURL: base, APIKey: "private-provider-key", Model: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := adk.NewTypedChatModelAgent(ctx, &adk.TypedChatModelAgentConfig[*schema.AgenticMessage]{Name: "responses", Model: resp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return httpapi.Config{Agent: a, Configure: func(r *http.Request, req *einoai.CreateRunRequest) error {
+		if req.Metadata["protocol"] != "aisdk" {
+			req.Messages = append([]*schema.Message{schema.SystemMessage("ADK-only marker")}, req.Messages...)
+		}
+		if req.Metadata["protocol"] == "responses" {
+			req.Agent = nil
+			req.AgenticAgent = b
+		}
+		return nil
+	}}
+}
+
 func sdkProvider(t *testing.T) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -33,11 +70,19 @@ func sdkProvider(t *testing.T) *httptest.Server {
 			t.Error("credential/session boundary")
 		}
 		data, _ := io.ReadAll(r.Body)
+		var provider struct {
+			Stream    bool
+			Text      struct{ Format struct{ Type string } }
+			Reasoning struct{ Effort string }
+		}
+		if json.Unmarshal(data, &provider) != nil || !provider.Stream || !strings.Contains(string(data), "ADK-only marker") {
+			t.Errorf("model did not receive the Eino run input: %s", data)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		stream := func() { w.Header().Set("Content-Type", "text/event-stream; charset=utf-8") }
 		switch r.URL.Path {
 		case "/v1/chat/completions":
-			q, s, err := openai.DecodeNativeRequest(strings.NewReader(string(data)))
+			q, s, err := openai.DecodeSDKRequest(strings.NewReader(string(data)))
 			if err != nil || len(q.Tools) != 1 || q.ParallelToolCalls.Value || !strings.Contains(string(data), "lookup") {
 				t.Errorf("chat request %s %v", data, err)
 			}
@@ -56,8 +101,8 @@ func sdkProvider(t *testing.T) *httptest.Server {
 			}
 			io.WriteString(w, "data: [DONE]\r\n\r\n")
 		case "/v1/responses":
-			q, s, err := responses.DecodeNativeRequest(strings.NewReader(string(data)))
-			if err != nil || q.PreviousResponseID.Value != "resp_prev" || !q.Store.Value || !strings.Contains(string(data), "function_call_output") {
+			q, s, err := responses.DecodeSDKRequest(strings.NewReader(string(data)))
+			if err != nil || provider.Text.Format.Type != "json_object" || provider.Reasoning.Effort != "low" || q.PreviousResponseID.Value != "resp_prev" || !q.Store.Value || !strings.Contains(string(data), "function_call_output") {
 				t.Errorf("responses request %s %v", data, err)
 			}
 			const base = `"id":"resp_1","model":"example","object":"response","created_at":1,"error":null,"instructions":null,"incomplete_details":null,"metadata":{},"parallel_tool_calls":true,"tools":[],"tool_choice":"auto","temperature":1,"top_p":1`
@@ -117,16 +162,18 @@ func TestJavaScriptSDKs(t *testing.T) {
 	defer db.Close()
 	svc := einoai.NewService(db, einoai.WithRunTimeout(15*time.Second))
 	a := &testAgent{pause: true}
-	cfg := httpapi.Config{Agent: a, Configure: func(r *http.Request, req *einoai.CreateRunRequest) error {
+	cfg := sdkAgents(t)
+	configure := cfg.Configure
+	cfg.Configure = func(r *http.Request, req *einoai.CreateRunRequest) error {
 		if req.SessionID == "ui-demo" {
+			req.Agent = a
 			var body aisdk.CreateRunRequest
 			if json.NewDecoder(r.Body).Decode(&body) != nil || body.Trigger != "submit-message" || body.MessageID != "m1" {
 				return fmt.Errorf("invalid UI transport body")
 			}
 		}
-		return nil
-	}}
-	cfg.UseOpenAI(sdkProvider(t).URL+"/v1", "private-provider-key")
+		return configure(r, req)
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/rich/", httpapi.New(svc, httpapi.Config{Prefix: "/rich", Agent: &richAgent{}}))
 	mux.Handle("/", httpapi.New(svc, cfg))
@@ -139,4 +186,48 @@ func TestJavaScriptSDKs(t *testing.T) {
 		t.Fatalf("SDKs failed %s %v", out, err)
 	}
 	t.Log(string(out))
+}
+
+func TestUIReconnectAuthorizationAndReplay(t *testing.T) {
+	db := sdkDB(t)
+	var saved *einoai.RunResult
+	done := make(chan *einoai.RunResult, 1)
+	cfg := httpapi.Config{Agent: &richAgent{}, Authorize: func(_ *http.Request, sid string) error {
+		if sid != "allowed" {
+			return fmt.Errorf("denied")
+		}
+		return nil
+	}, Configure: func(_ *http.Request, req *einoai.CreateRunRequest) error {
+		req.OnCompleted = func(_ context.Context, r *einoai.RunResult) error { done <- r; return nil }
+		return nil
+	}, LoadLatest: func(context.Context, string) (*einoai.RunResult, error) { return saved, nil }}
+	h := httpapi.New(einoai.NewService(db), cfg)
+	path := "/usechat/completions"
+	if w := send(h, "GET", path+"/denied/stream", ""); w.Code != 403 {
+		t.Fatal(w.Code)
+	}
+	if w := send(h, "GET", path+"/allowed/stream", "", "X-Session-ID", "different"); w.Code != 400 {
+		t.Fatal(w.Code)
+	}
+	if w := send(h, "GET", path+"/allowed/stream", "", "Last-Event-ID", "-1"); w.Code != 400 {
+		t.Fatal(w.Code)
+	}
+	original := send(h, "POST", path, `{"id":"allowed","messages":[{"role":"user","parts":[{"type":"text","text":"go"}]}]}`)
+	if original.Code != 200 || !strings.Contains(original.Body.String(), "source-url") {
+		t.Fatal(original.Body.String())
+	}
+	select {
+	case saved = <-done:
+	case <-time.After(time.Second * 3):
+		t.Fatal("no hook")
+	}
+	if w := send(h, "GET", path+"/allowed/stream", ""); w.Code != 204 {
+		t.Fatal(w.Code)
+	}
+	if w := send(h, "DELETE", "/sessions/allowed", ""); w.Code != 202 {
+		t.Fatal(w.Code)
+	}
+	if w := send(h, "POST", path, "", "X-Session-ID", "allowed"); w.Body.String() != original.Body.String() {
+		t.Fatal(w.Body.String())
+	}
 }

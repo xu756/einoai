@@ -6,7 +6,7 @@ import (
 )
 
 // The OpenAI Go SDK puts stream on the method, not in the parameters.
-func Native[T any](body io.Reader) (params T, stream bool, err error) {
+func SDK[T any](body io.Reader) (params T, stream bool, err error) {
 	var data json.RawMessage
 	if err = Decode(body, &data, false); err != nil {
 		return

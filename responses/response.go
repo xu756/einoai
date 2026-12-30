@@ -2,6 +2,7 @@ package responses
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,10 +10,11 @@ import (
 	"strings"
 
 	"github.com/xu756/einoai"
+	"github.com/xu756/einoai/internal/clienttools"
 	"github.com/xu756/einoai/internal/sse"
 )
 
-// Response contains public assistant text only. Server-side tools and native
+// Response contains assistant text and client function calls. Server tools and
 // reasoning stay in StreamResult.Output for the application.
 type Response struct {
 	ID                 string             `json:"id"`
@@ -30,7 +32,7 @@ type Response struct {
 	Background         bool               `json:"background"`
 	Instructions       *string            `json:"instructions"`
 	ParallelToolCalls  bool               `json:"parallel_tool_calls"`
-	ToolChoice         string             `json:"tool_choice"`
+	ToolChoice         any                `json:"tool_choice"`
 	Tools              []any              `json:"tools"`
 	Temperature        *float64           `json:"temperature"`
 	TopP               *float64           `json:"top_p"`
@@ -49,11 +51,14 @@ type IncompleteDetails struct {
 	Reason string `json:"reason"`
 }
 type Message struct {
-	ID      string       `json:"id"`
-	Type    string       `json:"type"`
-	Role    string       `json:"role"`
-	Status  string       `json:"status"`
-	Content []OutputText `json:"content"`
+	ID        string       `json:"id"`
+	Type      string       `json:"type"`
+	Role      string       `json:"role,omitempty"`
+	Name      string       `json:"name,omitempty"`
+	CallID    string       `json:"call_id,omitempty"`
+	Arguments *string      `json:"arguments,omitempty"`
+	Status    string       `json:"status"`
+	Content   []OutputText `json:"content,omitzero"`
 }
 type OutputText struct {
 	Type        string `json:"type"`
@@ -103,6 +108,14 @@ func consume(ctx context.Context, req Request, stream einoai.EventStream, emit e
 		emit = func(string, map[string]any) error { return nil }
 	}
 	var resp *Response
+	var tools clienttools.Tracker
+	for _, def := range req.Tools {
+		var t struct{ Name string }
+		if json.Unmarshal(def, &t) == nil {
+			tools.Declare(t.Name)
+		}
+	}
+	var start *einoai.RunEvent
 	var text strings.Builder
 	var runErr error
 	for {
@@ -121,11 +134,43 @@ func consume(ctx context.Context, req Request, stream einoai.EventStream, emit e
 		if ev == nil {
 			continue
 		}
+		tools.Observe(ev)
 		if resp == nil {
-			resp = &Response{ID: "resp_" + ev.RunID, Object: "response", CreatedAt: ev.CreatedAt.Unix(), Model: req.Model, Status: "in_progress", Output: []Message{}, Metadata: req.Metadata,
+			if start == nil {
+				start = ev
+			}
+			if req.Store && (ev.Type == einoai.EventRunCreated || ev.Type == einoai.EventRunStarted) {
+				continue
+			}
+			id := "resp_" + start.RunID
+			if req.Store && ev.Type == einoai.EventModelResponse {
+				if info, ok := einoai.DecodeEventData[einoai.ModelResponseData](ev); ok && info.ID != "" {
+					id = info.ID
+				}
+			}
+			resp = &Response{ID: id, Object: "response", CreatedAt: start.CreatedAt.Unix(), Model: req.Model, Status: "in_progress", Output: []Message{}, Metadata: req.Metadata,
 				Tools: []any{}, ToolChoice: "auto", ParallelToolCalls: true,
 				Temperature: req.Temperature, TopP: req.TopP, MaxOutputTokens: req.MaxOutputTokens,
 				Text: map[string]any{"format": map[string]any{"type": "text"}}, Truncation: "disabled",
+			}
+			resp.Store = req.Store
+			if req.PreviousResponseID != "" {
+				resp.PreviousResponseID = &req.PreviousResponseID
+			}
+			if req.Text != nil {
+				resp.Text = req.Text
+			}
+			if req.Reasoning != nil {
+				resp.Reasoning = req.Reasoning
+			}
+			if req.ParallelToolCalls != nil {
+				resp.ParallelToolCalls = *req.ParallelToolCalls
+			}
+			if len(req.ToolChoice) > 0 {
+				resp.ToolChoice = req.ToolChoice
+			}
+			for _, tool := range req.Tools {
+				resp.Tools = append(resp.Tools, tool)
 			}
 			if req.Instructions != "" {
 				resp.Instructions = &req.Instructions
@@ -176,7 +221,7 @@ func consume(ctx context.Context, req Request, stream einoai.EventStream, emit e
 			if (d.FinishReason == "error" || d.FinishReason == "failed") && runErr == nil {
 				runErr = errors.New("agent failed")
 			}
-			if err := resp.finish(emit, text.String(), result, runErr); err != nil {
+			if err := resp.finish(emit, text.String(), result, runErr, tools.Final(d)); err != nil {
 				return nil, result, err
 			}
 			return resp, result, runErr
@@ -184,7 +229,7 @@ func consume(ctx context.Context, req Request, stream einoai.EventStream, emit e
 	}
 }
 
-func (r *Response) finish(emit emitFunc, text string, result *einoai.StreamResult, runErr error) error {
+func (r *Response) finish(emit emitFunc, text string, result *einoai.StreamResult, runErr error, calls []clienttools.Call) error {
 	if u := einoai.NormalizeTokenUsage(result.Usage); u != nil {
 		r.Usage = &Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, TotalTokens: u.TotalTokens}
 		r.Usage.InputTokensDetails.CachedTokens = u.CachedInputTokens
@@ -220,6 +265,26 @@ func (r *Response) finish(emit emitFunc, text string, result *einoai.StreamResul
 		if err := emit("response.output_item.done", map[string]any{"output_index": 0, "item": item}); err != nil {
 			return err
 		}
+	}
+	for _, call := range calls {
+		index := len(r.Output)
+		item := Message{ID: fmt.Sprintf("fc_%s_%d", r.ID, index), Type: "function_call", Status: "in_progress", Name: call.Name, CallID: call.ID, Arguments: new(string)}
+		if err := emit("response.output_item.added", map[string]any{"output_index": index, "item": item}); err != nil {
+			return err
+		}
+		for _, delta := range call.Deltas {
+			if err := emit("response.function_call_arguments.delta", map[string]any{"output_index": index, "item_id": item.ID, "delta": delta}); err != nil {
+				return err
+			}
+		}
+		item.Arguments, item.Status = &call.Arguments, "completed"
+		if err := emit("response.function_call_arguments.done", map[string]any{"output_index": index, "item_id": item.ID, "arguments": item.Arguments}); err != nil {
+			return err
+		}
+		if err := emit("response.output_item.done", map[string]any{"output_index": index, "item": item}); err != nil {
+			return err
+		}
+		r.Output = append(r.Output, item)
 	}
 	// Cancellation has a Response status but no dedicated Responses SSE
 	// event. Use the incomplete terminal event for a locally cancelled run.

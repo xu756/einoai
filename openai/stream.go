@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xu756/einoai"
+	"github.com/xu756/einoai/internal/clienttools"
 	"github.com/xu756/einoai/internal/sse"
 
 	"github.com/cloudwego/eino/schema"
@@ -34,8 +35,9 @@ type choice struct {
 }
 
 type delta struct {
-	Role    string `json:"role,omitempty"`
-	Content string `json:"content,omitempty"`
+	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+	Role      string     `json:"role,omitempty"`
+	Content   string     `json:"content,omitempty"`
 }
 
 type usage struct {
@@ -55,6 +57,7 @@ type completionTokensDetails struct {
 }
 
 type streamState struct {
+	tools        clienttools.Tracker
 	completionID string
 	created      int64
 	modelName    string
@@ -109,12 +112,17 @@ func newStreamState(req ChatCompletionsRequest, first *einoai.RunEvent) *streamS
 	if created.IsZero() {
 		created = time.Now()
 	}
-	return &streamState{
+	s := &streamState{
 		completionID: "chatcmpl-" + id,
 		created:      created.Unix(),
 		modelName:    req.Model,
 		includeUsage: req.StreamOptions != nil && req.StreamOptions.IncludeUsage,
 	}
+	for _, tool := range req.Tools {
+		name, _ := tool.Function["name"].(string)
+		s.tools.Declare(name)
+	}
+	return s
 }
 
 func (s *streamState) chunk(choices []choice, u *usage) chatCompletionChunk {
@@ -175,6 +183,7 @@ func CollectChatCompletion(ctx context.Context, req ChatCompletionsRequest, stre
 	var streamErr error
 	var state *streamState
 	finishReason := "stop"
+	var calls []clienttools.Call
 collect:
 	for {
 		ev, err := stream.Next(ctx)
@@ -193,6 +202,7 @@ collect:
 		if state == nil {
 			state = newStreamState(req, ev)
 		}
+		state.tools.Observe(ev)
 		switch ev.Type {
 		case einoai.EventTextDelta:
 			data, _ := einoai.DecodeEventData[einoai.TextData](ev)
@@ -218,6 +228,7 @@ collect:
 			if data.Usage != nil {
 				finalUsage = convertUsage(data.Usage)
 			}
+			calls = state.tools.Final(data)
 			if data.Output != nil {
 				output = data.Output
 			}
@@ -233,6 +244,17 @@ collect:
 	message := map[string]any{
 		"role":    "assistant",
 		"content": content.String(), "refusal": nil, "annotations": []any{},
+	}
+	if len(calls) > 0 {
+		finishReason = "tool_calls"
+		if content.Len() == 0 {
+			message["content"] = nil
+		}
+		tools := make([]ToolCall, 0, len(calls))
+		for _, c := range calls {
+			tools = append(tools, ToolCall{ID: c.ID, Type: "function", Function: FunctionCall{Name: c.Name, Arguments: c.Arguments}})
+		}
+		message["tool_calls"] = tools
 	}
 	body := map[string]any{
 		"id":      state.completionID,
@@ -252,6 +274,7 @@ collect:
 }
 
 func writeEvent(w chatCompletionStreamWriter, state *streamState, ev *einoai.RunEvent) (bool, error) {
+	state.tools.Observe(ev)
 	d := delta{}
 	var finishReason any
 
@@ -281,6 +304,19 @@ func writeEvent(w chatCompletionStreamWriter, state *streamState, ev *einoai.Run
 		if state.failed {
 			return true, nil
 		}
+		for index, call := range state.tools.Final(data) {
+			finishReason = "tool_calls"
+			for i, args := range call.Deltas {
+				tc := ToolCall{Index: &index, Function: FunctionCall{Arguments: args}}
+				if i == 0 {
+					tc.ID, tc.Type, tc.Function.Name = call.ID, "function", call.Name
+				}
+				part := delta{ToolCalls: []ToolCall{tc}}
+				if err := w.writeChunk(state.chunk([]choice{{Index: 0, Delta: part}}, nil)); err != nil {
+					return false, err
+				}
+			}
+		}
 		if state.includeUsage {
 			if err := w.writeChunk(state.chunk([]choice{{Index: 0, Delta: d, FinishReason: finishReason}}, nil)); err != nil {
 				return false, err
@@ -304,7 +340,7 @@ func writeEvent(w chatCompletionStreamWriter, state *streamState, ev *einoai.Run
 	if err := w.writeChunk(state.chunk([]choice{{Index: 0, Delta: d, FinishReason: finishReason}}, nil)); err != nil {
 		return false, err
 	}
-	return ev.Type == einoai.EventFinish && finishReason != "tool_calls", nil
+	return ev.Type == einoai.EventFinish, nil
 }
 
 func normalizeFinishReason(reason string) string {

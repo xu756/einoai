@@ -30,6 +30,8 @@ const params = {
   text: { format: { type: 'json_object' } }, store: true,
 }
 const res = await openai.responses.create(params)
+assert.equal(res.id, "resp_1")
+assert.equal(res.previous_response_id, "resp_prev")
 assert.equal(res.output_text, '{"ok":true}')
 const events = await openai.responses.create({ ...params, stream: true })
 const names = []

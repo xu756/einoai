@@ -54,20 +54,16 @@ func (s *service) CreateRun(ctx context.Context, req CreateRunRequest) (*RunInfo
 	if req.SessionID == "" {
 		return nil, errors.New("sessionID is required")
 	}
-	if req.Agent == nil && req.AgenticAgent == nil && req.Protocol == nil {
+	if req.Agent == nil && req.AgenticAgent == nil {
 		return nil, errors.New("agent is required")
 	}
 
-	if (req.Agent != nil && req.AgenticAgent != nil) || (req.Protocol != nil && (req.Agent != nil || req.AgenticAgent != nil)) {
+	if req.Agent != nil && req.AgenticAgent != nil {
 		return nil, errors.New("specify only one agent")
 	}
-	var snapshotMessages []*schema.Message
-	if req.Protocol == nil || len(req.Messages) > 0 {
-		var err error
-		snapshotMessages, err = requestSnapshotMessages(req.Messages)
-		if err != nil {
-			return nil, err
-		}
+	snapshotMessages, err := requestSnapshotMessages(req.Messages)
+	if err != nil {
+		return nil, err
 	}
 
 	lock := s.sessionLock(req.SessionID)
@@ -341,26 +337,23 @@ func newRunResult(run *RunInfo, input []*schema.Message, state *runEventBuilder)
 	var usage *schema.TokenUsage
 	var finishReason string
 	var uiChunks []UIChunkData
-	var frames []ProtocolFrame
+	var modelResponseID string
 	if state != nil {
 		uiChunks = state.uiChunks
-		frames = state.frames
+		modelResponseID = state.modelResponseID
 		output = state.outputMessages
 		usage = state.usage
 		finishReason = state.finishReason
-		if run.Status == RunStatusCompleted && state.providerReason != "" {
-			finishReason = state.providerReason
-		}
 	}
 	return &RunResult{
-		Run:          cloneRunInfo(run),
-		Input:        cloneMessages(input),
-		Output:       cloneMessages(output),
-		Messages:     cloneMessages(append(append([]*schema.Message{}, input...), output...)),
-		Usage:        cloneTokenUsage(usage),
-		UIChunks:     uiChunks,
-		Frames:       frames,
-		FinishReason: finishReason,
+		Run:             cloneRunInfo(run),
+		Input:           cloneMessages(input),
+		Output:          cloneMessages(output),
+		Messages:        cloneMessages(append(append([]*schema.Message{}, input...), output...)),
+		Usage:           cloneTokenUsage(usage),
+		FinishReason:    finishReason,
+		ModelResponseID: modelResponseID,
+		UIChunks:        uiChunks,
 	}
 }
 

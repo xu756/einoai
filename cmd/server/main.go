@@ -58,19 +58,6 @@ func main() {
 func serverConfig(ctx context.Context) (httpapi.Config, error) {
 	cfg := httpapi.Config{Prefix: "/api", Model: os.Getenv("MODEL_NAME")}
 	key, base := os.Getenv("OPENAI_API_KEY"), os.Getenv("OPENAI_BASE_URL")
-	// Native OpenAI calls retain every provider field. A configured ADK
-	// confirmation tool must never be bypassed by selecting a different route.
-	switch mode := envOr("OPENAI_MODE", "auto"); mode {
-	case "auto", "native":
-		if os.Getenv("ENABLE_CONFIRM_TOOL") != "true" {
-			cfg.UseOpenAI(base, key)
-		} else if mode == "native" {
-			return cfg, fmt.Errorf("ENABLE_CONFIRM_TOOL requires auto or agent mode")
-		}
-	case "agent":
-	default:
-		return cfg, fmt.Errorf("unsupported OPENAI_MODE %q", mode)
-	}
 	var tools adk.ToolsConfig
 	if os.Getenv("ENABLE_CONFIRM_TOOL") == "true" {
 		confirm, err := confirmationTool()

@@ -50,7 +50,7 @@ func TestInvalidInput(t *testing.T) {
 		`{"input":[{"type":"function_call_output","output":"x"}]}`,
 		`{"input":[{"role":"user","content":[{"type":"input_image"}]}]}`,
 		`{"input":[{"role":"user","content":[{"type":"bad"}]}]}`,
-		`{"input":"a","previous_response_id":"resp_x"}`, `{"input":"a","tools":[{}]}`,
+		`{"input":"a","previous_response_id":42}`, `{"input":"a","tools":[{}]}`,
 		`{"input":"a","background":true}`, `{"input":"a","max_output_tokens":-1}`,
 	} {
 		req, err := DecodeRequest(strings.NewReader(body))

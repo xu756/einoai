@@ -1,4 +1,4 @@
-// Package responses adapts the stateless OpenAI Responses API to Eino runs.
+// Package responses adapts the OpenAI Responses API to Eino runs.
 package responses
 
 import (
@@ -14,8 +14,7 @@ import (
 )
 
 // Request accepts either a JSON string or a list of input items.
-// The agent owns its tools. Storage and server-managed conversations are
-// deliberately not enabled by the stateless adapter.
+// Executable tools belong to the agent. Client declarations describe output.
 type Request struct {
 	Model              string            `json:"model"`
 	Input              json.RawMessage   `json:"input"`
@@ -28,6 +27,10 @@ type Request struct {
 	Store              bool              `json:"store,omitempty"`
 	Background         bool              `json:"background,omitempty"`
 	PreviousResponseID string            `json:"previous_response_id,omitempty"`
+	Text               map[string]any    `json:"text,omitempty"`
+	Reasoning          map[string]any    `json:"reasoning,omitempty"`
+	ToolChoice         json.RawMessage   `json:"tool_choice,omitempty"`
+	ParallelToolCalls  *bool             `json:"parallel_tool_calls,omitempty"`
 	Tools              []json.RawMessage `json:"tools,omitempty"`
 }
 
@@ -61,15 +64,17 @@ func DecodeRequest(body io.Reader) (Request, error) {
 }
 
 func (req Request) validate() error {
+	for _, raw := range req.Tools {
+		var tool struct{ Type, Name string }
+		if json.Unmarshal(raw, &tool) != nil || tool.Type != "function" || tool.Name == "" {
+			return errors.New("expected a named function tool")
+		}
+	}
 	switch {
 	case len(req.Input) == 0 || string(req.Input) == "null":
 		return errors.New("input is required")
-	case req.Store || req.PreviousResponseID != "":
-		return errors.New("stored responses are unsupported; send the full input history")
 	case req.Background:
 		return errors.New("background mode is unsupported")
-	case len(req.Tools) > 0:
-		return errors.New("client-defined tools are unsupported; configure tools on the agent")
 	case req.MaxOutputTokens != nil && *req.MaxOutputTokens <= 0:
 		return errors.New("max_output_tokens must be positive")
 	case req.Temperature != nil && (*req.Temperature < 0 || *req.Temperature > 2):

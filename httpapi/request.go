@@ -10,7 +10,7 @@ import (
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
-	"github.com/xu756/einoai"
+
 	"github.com/xu756/einoai/aisdk"
 	"github.com/xu756/einoai/openai"
 	"github.com/xu756/einoai/responses"
@@ -25,7 +25,7 @@ const (
 // Save only the settings needed to reproduce frames, never the prompt.
 type format struct {
 	protocol     string
-	native       bool
+	wire         *wireOptions
 	sampling     *sampling
 	model        string
 	stream       bool
@@ -41,8 +41,9 @@ type sampling struct {
 
 type input struct {
 	format
-	session  string
-	runner   einoai.ProtocolRunner
+	session             string
+	chatOnly, typedOnly bool
+
 	messages []*schema.Message
 	options  []adk.AgentRunOption
 }
@@ -53,6 +54,7 @@ func decode(protocol string, body io.Reader, defaultModel string) (input, error)
 	var temperature, topP *float64
 	var maxTokens *int
 	var opts []model.Option
+	m := newModelOptions()
 	switch protocol {
 	case ui:
 		req, e := aisdk.DecodeCompletionsRequest(body)
@@ -72,6 +74,7 @@ func decode(protocol string, body io.Reader, defaultModel string) (input, error)
 		}
 		if len(stops) > 0 {
 			opts = append(opts, model.WithStop(stops))
+			in.chatOnly = true
 		}
 		in.model, in.stream = req.Model, req.Stream
 		in.includeUsage = req.StreamOptions != nil && req.StreamOptions.IncludeUsage
@@ -79,6 +82,10 @@ func decode(protocol string, body io.Reader, defaultModel string) (input, error)
 		if maxTokens == nil {
 			maxTokens = req.MaxTokens
 		}
+		if err := m.fromChat(req); err != nil {
+			return in, err
+		}
+		in.chatOnly = in.chatOnly || req.LogitBias != nil || req.PresencePenalty != nil || req.FrequencyPenalty != nil || req.Seed != nil || req.Store
 		in.messages, err = openai.ToSchemaMessages(req)
 	case response:
 		req, e := responses.DecodeRequest(body)
@@ -90,6 +97,10 @@ func decode(protocol string, body io.Reader, defaultModel string) (input, error)
 		if temperature != nil || topP != nil || maxTokens != nil {
 			in.sampling = &sampling{temperature, topP, maxTokens}
 		}
+		if err := m.fromResponses(req); err != nil {
+			return in, err
+		}
+		in.typedOnly = req.Store || req.PreviousResponseID != "" || req.Reasoning["summary"] != nil
 		in.messages, err = responses.ToSchemaMessages(req)
 	}
 	if err != nil {
@@ -116,6 +127,7 @@ func decode(protocol string, body io.Reader, defaultModel string) (input, error)
 		}
 		opts = append(opts, model.WithMaxTokens(*maxTokens))
 	}
+	opts = append(opts, m.finish(&in)...)
 	if len(opts) > 0 {
 		in.options = []adk.AgentRunOption{adk.WithChatModelOptions(opts)}
 	}
@@ -128,10 +140,6 @@ func chatSettings(req openai.ChatCompletionsRequest) ([]string, error) {
 	switch {
 	case req.N != nil && *req.N != 1:
 		return nil, errors.New("only n=1 is supported")
-	case len(req.Tools) > 0 || len(req.ToolChoice) > 0 || req.ParallelToolCalls != nil:
-		return nil, errors.New("configure tools on the agent")
-	case len(req.ResponseFormat) > 0 || len(req.LogitBias) > 0 || req.PresencePenalty != nil || req.FrequencyPenalty != nil:
-		return nil, errors.New("response_format, logit_bias and penalties are unsupported")
 	case req.MaxTokens != nil && req.MaxCompletionTokens != nil:
 		return nil, errors.New("provide either max_tokens or max_completion_tokens")
 	case req.Temperature != nil && (*req.Temperature < 0 || *req.Temperature > 2):
@@ -159,8 +167,9 @@ func chatSettings(req openai.ChatCompletionsRequest) ([]string, error) {
 
 func (f format) settings() map[string]any {
 	settings := map[string]any{"protocol": f.protocol, "model": f.model, "include_usage": f.includeUsage, "stream": f.stream}
-	if f.native {
-		settings["native"] = true
+	if f.wire != nil {
+		raw, _ := json.Marshal(f.wire)
+		settings["wire_options"] = string(raw)
 	}
 	if f.sampling != nil {
 		settings["sampling"] = *f.sampling
@@ -179,8 +188,13 @@ func savedFormat(settings map[string]any) (format, error) {
 	name, _ := settings["model"].(string)
 	usage, _ := settings["include_usage"].(bool)
 	stream, _ := settings["stream"].(bool)
-	native, _ := settings["native"].(bool)
-	f := format{protocol: protocol, native: native, model: name, includeUsage: usage, stream: protocol == ui || stream}
+
+	f := format{protocol: protocol, model: name, includeUsage: usage, stream: protocol == ui || stream}
+	if raw, _ := settings["wire_options"].(string); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &f.wire); err != nil {
+			return format{}, err
+		}
+	}
 	if protocol != response {
 		return f, nil
 	}

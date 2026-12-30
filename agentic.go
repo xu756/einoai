@@ -86,6 +86,12 @@ func (b *runEventBuilder) writeAgentic(ctx context.Context, m *schema.AgenticMes
 	if meta := m.ResponseMeta; meta != nil {
 		msg.ResponseMeta = &schema.ResponseMeta{Usage: meta.TokenUsage}
 		if ext := meta.OpenAIExtension; ext != nil {
+			if ext.ID != "" && b.modelResponseID == "" {
+				b.modelResponseID = ext.ID
+				if _, err := b.sink.appendEvent(ctx, b.sessionID, b.runID, EventModelResponse, ModelResponseData{ID: ext.ID}); err != nil {
+					return err
+				}
+			}
 			switch ext.Status {
 			case "failed":
 				if ext.Error != nil {
