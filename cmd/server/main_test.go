@@ -13,181 +13,9 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/option"
-	"github.com/openai/openai-go/v3/responses"
 	"github.com/redis/go-redis/v9"
 	"github.com/xu756/einoai"
 )
-
-// Exercise both real Eino model adapters and the official OpenAI client with
-// loopback transports. No external credentials or model calls are required.
-func TestSDKRoundTrip(t *testing.T) {
-	for _, protocol := range []string{"chat", "responses"} {
-		t.Run(protocol, func(t *testing.T) {
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				body, _ := io.ReadAll(r.Body)
-				var req map[string]any
-				if err := json.Unmarshal(body, &req); err != nil {
-					t.Error(err)
-				}
-				wantModel := "requested"
-				if strings.Contains(string(body), "fallback hello") {
-					wantModel = "fallback"
-				}
-				if req["stream"] != true || req["model"] != wantModel || !strings.Contains(string(body), "hello") {
-					t.Errorf("unexpected upstream request %s %s", r.URL, body)
-				}
-				if strings.Contains(string(body), "format hello") {
-					if protocol == "chat" {
-						if !strings.Contains(string(body), `"response_format"`) || !strings.Contains(string(body), `"json_schema":{`) || !strings.Contains(string(body), `"reasoning_effort":"low"`) {
-							t.Errorf("invalid Chat options %s", body)
-						}
-					} else {
-						if !strings.Contains(string(body), `"text":{"format":`) || strings.Contains(string(body), `"json_schema":{`) || !strings.Contains(string(body), `"effort":"low"`) {
-							t.Errorf("invalid Responses options %s", body)
-						}
-					}
-				}
-				w.Header().Set("Content-Type", "text/event-stream")
-				if protocol == "chat" {
-					if r.URL.Path != "/v1/chat/completions" {
-						t.Error(r.URL.Path)
-					}
-					for _, data := range []string{
-						`{"id":"cc","choices":[{"index":0,"delta":{"role":"assistant","content":"answer"}}]}`,
-						`{"id":"cc","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
-						`{"id":"cc","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`,
-						"[DONE]",
-					} {
-						fmt.Fprintf(w, "data: %s\n\n", data)
-					}
-					return
-				}
-				if r.URL.Path != "/v1/responses" || req["store"] != false || (!strings.Contains(string(body), "UI hello") && req["max_output_tokens"] != float64(60)) {
-					t.Errorf("unexpected Responses request: %s %s", r.URL, body)
-				}
-				writeResponse(w)
-			}))
-			defer upstream.Close()
-			t.Setenv("OPENAI_API_KEY", "fake")
-			t.Setenv("OPENAI_BASE_URL", upstream.URL+"/v1")
-			t.Setenv("MODEL_NAME", "default")
-			t.Setenv("OPENAI_PROTOCOL", protocol)
-
-			t.Setenv("ENABLE_CONFIRM_TOOL", "false")
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			cfg, err := serverConfig(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			db := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
-			defer db.Close()
-			// The HTTP default must override the model adapter's original default.
-			cfg.Model = "fallback"
-			server := httptest.NewServer(newRouter(einoai.NewService(db), cfg))
-			defer server.Close()
-			client := openai.NewClient(option.WithAPIKey("test"), option.WithBaseURL(server.URL+"/api/v1"), option.WithMaxRetries(0))
-			// One configured Eino model serves all three endpoints. Even the UI
-			// route must hit the selected adapter, with server-side model options.
-			ui, err := server.Client().Post(server.URL+"/api/usechat/completions", "application/json", strings.NewReader(`{"id":"test-ui","model":"requested","messages":[{"role":"user","parts":[{"type":"text","text":"UI hello"}]}]}`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			uiData, err := io.ReadAll(ui.Body)
-			ui.Body.Close()
-			if err != nil || ui.StatusCode != 200 || !strings.Contains(string(uiData), `"delta":"answer"`) || !strings.Contains(string(uiData), "[DONE]") {
-				t.Fatalf("UI %d %v %s", ui.StatusCode, err, uiData)
-			}
-			for path, body := range map[string]string{
-				"/v1/chat/completions": `{"model":"requested","max_completion_tokens":60,"messages":[{"role":"user","content":"format hello"}],"reasoning_effort":"low","response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object"}}}}`,
-				"/v1/responses":        `{"model":"requested","max_output_tokens":60,"input":"format hello","reasoning":{"effort":"low"},"text":{"format":{"type":"json_schema","name":"answer","schema":{"type":"object"}}}}`,
-			} {
-				r, err := server.Client().Post(server.URL+"/api"+path, "application/json", strings.NewReader(body))
-				if err != nil {
-					t.Fatal(err)
-				}
-				data, err := io.ReadAll(r.Body)
-				r.Body.Close()
-				if err != nil || r.StatusCode != 200 || !strings.Contains(string(data), "answer") {
-					t.Fatalf("structured output %s: %v %d %s", path, err, r.StatusCode, data)
-				}
-			}
-			chatParams := openai.ChatCompletionNewParams{
-				Model:               "requested",
-				Messages:            []openai.ChatCompletionMessageParamUnion{openai.UserMessage("hello")},
-				MaxCompletionTokens: openai.Int(60),
-			}
-			chat, err := client.Chat.Completions.New(ctx, chatParams)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(chat.Choices) != 1 || chat.Choices[0].Message.Content != "answer" || chat.Usage.TotalTokens != 5 {
-				t.Fatal(chat.RawJSON())
-			}
-			chatStream := client.Chat.Completions.NewStreaming(ctx, chatParams)
-			defer chatStream.Close()
-			var streamed string
-			for chatStream.Next() {
-				for _, choice := range chatStream.Current().Choices {
-					streamed += choice.Delta.Content
-				}
-			}
-			if err := chatStream.Err(); err != nil || streamed != "answer" {
-				t.Fatalf("chat stream: %v %q", err, streamed)
-			}
-
-			// No model supplied. A direct request tests the handler fallback
-			// independently of the SDK, which requires an explicit model.
-			fallback, err := http.NewRequestWithContext(ctx, "POST", server.URL+"/api/v1/responses", strings.NewReader(`{"input":"fallback hello","max_output_tokens":60}`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			res, err := server.Client().Do(fallback)
-			if err != nil {
-				t.Fatal(err)
-			}
-			data, err := io.ReadAll(res.Body)
-			res.Body.Close()
-			if err != nil || res.StatusCode != 200 || !strings.Contains(string(data), `"model":"fallback"`) {
-				t.Fatalf("default model: %v %s", err, data)
-			}
-
-			params := responses.ResponseNewParams{Model: "requested", Input: responses.ResponseNewParamsInputUnion{OfString: openai.String("hello")}, MaxOutputTokens: openai.Int(60)}
-			result, err := client.Responses.New(ctx, params)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if result.OutputText() != "answer" || result.Status != "completed" || result.Usage.TotalTokens != 5 {
-				t.Fatalf("unexpected JSON %s", result.RawJSON())
-			}
-			stream := client.Responses.NewStreaming(ctx, params)
-			defer stream.Close()
-			var delta, final string
-			count := int64(0)
-			for stream.Next() {
-				ev := stream.Current()
-				if ev.SequenceNumber != count {
-					t.Errorf("sequence %d expected %d", ev.SequenceNumber, count)
-				}
-				count++
-				switch data := ev.AsAny().(type) {
-				case responses.ResponseTextDeltaEvent:
-					delta += data.Delta
-				case responses.ResponseCompletedEvent:
-					final = data.Response.OutputText()
-				}
-			}
-			if err := stream.Err(); err != nil {
-				t.Fatal(err)
-			}
-			if delta != "answer" || final != delta {
-				t.Fatalf("got %q final %q", delta, final)
-			}
-		})
-	}
-}
 
 func writeResponse(w http.ResponseWriter) {
 	for _, data := range []string{
@@ -262,96 +90,63 @@ data: [DONE]
 			t.Setenv("ENABLE_CONFIRM_TOOL", "true")
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
-			cfg, err := serverConfig(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			db := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
-			defer db.Close()
-			svc := einoai.NewService(db, einoai.WithRunTimeout(6*time.Second))
-			router := newRouter(svc, cfg)
-			request := func(method, path, body string, want int) *httptest.ResponseRecorder {
+			cache := miniredis.RunT(t)
+			connect := func() (http.Handler, *redis.Client) {
 				t.Helper()
-				req := httptest.NewRequestWithContext(ctx, method, "/api"+path, strings.NewReader(body))
-				req.Header.Set("X-Session-ID", "s")
-				req.Header.Set("Content-Type", "application/json")
-				if method == "POST" && body == "" {
-					req.Header.Set("Accept", "text/event-stream")
-				}
-				w := httptest.NewRecorder()
-				router.ServeHTTP(w, req)
-				if w.Code != want {
-					t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body)
-				}
-				return w
-			}
-			start := request("POST", "/v1/responses", `{"input":"please confirm"}`, 409)
-			runID := start.Header().Get("X-Run-ID")
-			if runID == "" || start.Header().Get("X-Session-ID") != "s" || !strings.Contains(start.Body.String(), "run_interrupted") {
-				t.Fatal(start.Header(), start.Body)
-			}
-			var current struct {
-				Run *einoai.RunInfo `json:"run"`
-			}
-			status := request("GET", "/sessions/s", "", 200)
-			if json.Unmarshal(status.Body.Bytes(), &current) != nil || current.Run == nil || current.Run.RunID != runID || current.Run.Interrupt == nil {
-				t.Fatal(status.Body)
-			}
-			pause := current.Run.Interrupt
-			answer := einoai.ResumeRequest{InterruptID: pause.ID, Targets: map[string]any{}}
-			for id, prompt := range pause.Targets {
-				if prompt != "Continue?" {
-					t.Fatal(prompt)
-				}
-				answer.Targets[id] = true
-			}
-			data, err := json.Marshal(answer)
-			if err != nil || len(answer.Targets) != 1 {
-				t.Fatal(err, answer)
-			}
-			request("POST", "/sessions/s", string(data), 202)
-			replay := request("POST", "/v1/responses", "", 200)
-			if !replay.Flushed || replay.Header().Get("X-Run-ID") != runID || !strings.Contains(replay.Body.String(), "event: response.completed") || !strings.Contains(replay.Body.String(), "answer") {
-				t.Fatal(replay.Header(), replay.Body)
-			}
-			// The same ADK execution must retain the actual server-side tool history.
-			events, err := svc.SubscribeEvents(ctx, einoai.SubscribeRequest{SessionID: "s", RunID: runID})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer events.Close()
-			var paused, toolResult bool
-			for {
-				ev, err := events.Next(ctx)
+				cfg, err := serverConfig(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
-				switch ev.Type {
-				case einoai.EventInterrupted:
-					if paused {
-						t.Fatal("unexpected second interrupt")
-					}
-					paused = true
-					got, ok := einoai.DecodeEventData[einoai.Interrupt](ev)
-					if !ok || got.ID != pause.ID {
-						t.Fatal(ev.Data)
-					}
-				case einoai.EventToolResult:
-					toolResult = true
-				case einoai.EventError:
-					t.Fatal(ev.Data)
-				case einoai.EventFinish:
-					d, _ := einoai.DecodeEventData[einoai.FinishData](ev)
-					if einoai.IsToolStep(d.FinishReason) {
-						continue
-					}
-					if !paused || !toolResult || calls.Load() != 2 || len(d.Output) != 3 || d.Output[2].Content != "answer" {
-						t.Fatalf("paused=%t tool result=%t calls=%d output=%v", paused, toolResult, calls.Load(), d.Output)
-					}
-					request("DELETE", "/sessions/s", "", 202)
-					request("POST", "/v1/responses", "", 404)
-					return
+				db := redis.NewClient(&redis.Options{Addr: cache.Addr()})
+				return newRouter(einoai.NewService(db, einoai.WithRunTimeout(5*time.Second)), cfg), db
+			}
+			router, db := connect()
+			post := func(body string) string {
+				t.Helper()
+				r := httptest.NewRequestWithContext(ctx, "POST", "/api/agent", strings.NewReader(body))
+				r.Header.Set("X-Session-ID", "s")
+				r.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, r)
+				if w.Code != 200 || !w.Flushed || w.Header().Get("X-Session-ID") != "s" || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") {
+					t.Fatal(w.Code, w.Header(), w.Body)
 				}
+				return w.Body.String()
+			}
+			first := post(`{"threadId":"s","runId":"r1","messages":[{"id":"question","role":"user","content":"please confirm"}]}`)
+			db.Close()
+			var last struct {
+				Outcome struct {
+					Type       string
+					Interrupts []struct{ ID, Message string }
+				}
+			}
+			for _, line := range strings.Split(first, "\n") {
+				if raw, ok := strings.CutPrefix(line, "data: "); ok {
+					if err := json.Unmarshal([]byte(raw), &last); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if last.Outcome.Type != "interrupt" || len(last.Outcome.Interrupts) != 1 || last.Outcome.Interrupts[0].Message != "Continue?" || strings.Contains(first, "call_1") {
+				t.Fatal(first)
+			}
+			// Recreate the Gin server, Redis client, Eino model, agent and tools.
+			router, db = connect()
+			defer db.Close()
+			if reload := post(""); reload != first {
+				t.Fatal(reload)
+			}
+			answer := fmt.Sprintf(`{"threadId":"s","runId":"r2","messages":[],"resume":[{"interruptId":%q,"status":"resolved","payload":true}]}`, last.Outcome.Interrupts[0].ID)
+			out := post(answer)
+			if !strings.Contains(out, `"delta":"answer"`) || !strings.Contains(out, `"type":"success"`) || strings.Contains(out, `"runId":"r1"`) {
+				t.Fatal(out)
+			}
+			if retry := post(answer); retry != out || calls.Load() != 2 {
+				t.Fatal(retry, calls.Load())
+			}
+			if replay := post(""); replay != first+out {
+				t.Fatal("different history", replay)
 			}
 		})
 	}

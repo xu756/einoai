@@ -1,448 +1,192 @@
 package httpapi_test
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/schema"
 	"github.com/redis/go-redis/v9"
 	"github.com/xu756/einoai"
+	"github.com/xu756/einoai/agui"
 	"github.com/xu756/einoai/httpapi"
 )
 
-var protocols = []struct{ path, body, final string }{
-	{"/usechat/completions", `{"messages":[{"role":"user","parts":[{"type":"text","text":"hi"}]}]}`, `"type":"finish"`},
-	{"/v1/chat/completions", `{"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`, `"finish_reason":"stop"`},
-	{"/v1/responses", `{"stream":true,"input":"hi","metadata":{"key":"value"}}`, "response.completed"},
-}
-
-type liveAgent struct {
-	testAgent
-	release chan struct{}
-}
-
-func (a *liveAgent) Run(ctx context.Context, _ *adk.AgentInput, _ ...adk.AgentRunOption) *adk.AsyncIterator[*adk.AgentEvent] {
-	a.calls.Add(1)
-	it, gen := adk.NewAsyncIteratorPair[*adk.AgentEvent]()
-	defer gen.Close()
-	sr, sw := schema.Pipe[*schema.Message](2)
-	go func() {
-		defer sw.Close()
-		sw.Send(schema.AssistantMessage("before-refresh", nil), nil)
-		select {
-		case <-ctx.Done():
-		case <-a.release:
-			sw.Send(&schema.Message{Content: "after-refresh", ResponseMeta: &schema.ResponseMeta{FinishReason: "stop"}}, nil)
-		}
-	}()
-	gen.Send(adk.EventFromMessage(nil, sr, schema.Assistant, ""))
-	return it
-}
-
-// Simulate a reload: discard the first HTTP connection, all rendered text,
-// the request, and every response header. The route still knows the session.
-func TestRefreshOnlyNeedsSessionID(t *testing.T) {
-	for _, tc := range protocols {
-		t.Run(tc.path, func(t *testing.T) {
-			db := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
-			defer db.Close()
-			a := &liveAgent{release: make(chan struct{})}
-			var configured, started atomic.Int32
-			cfg := httpapi.Config{Agent: a, Model: "test", Configure: func(_ *http.Request, req *einoai.CreateRunRequest) error {
-				configured.Add(1)
-				req.OnStarted = func(ctx context.Context, run *einoai.RunInfo, input []*schema.Message) error {
-					if run.Status != einoai.RunStatusRunning || run.SessionID != "tenant:1" || run.RunID == "" || len(input) != 1 || input[0].Content != "hi" || a.calls.Load() != 0 {
-						return errors.New("input was not available before generation")
-					}
-					started.Add(1)
-					return nil
-				}
-				return nil
-			}}
-			first := httptest.NewServer(httpapi.New(einoai.NewService(db), cfg))
-			defer first.Close()
-			other := httptest.NewServer(httpapi.New(einoai.NewService(db), cfg))
-			defer other.Close()
-			release := sync.OnceFunc(func() { close(a.release) })
-			defer release()
-			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
-			defer cancel()
-			connect := func(server *httptest.Server, body string) (*http.Response, *bufio.Reader) {
-				req, err := http.NewRequestWithContext(ctx, "POST", server.URL+tc.path, strings.NewReader(body))
-				if err != nil {
-					t.Fatal(err)
-				}
-				req.Header.Set("X-Session-ID", "tenant:1")
-				resp, err := server.Client().Do(req)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-					resp.Body.Close()
-					t.Fatal(resp.StatusCode, resp.Header)
-				}
-				rd := bufio.NewReader(resp.Body)
-				for {
-					line, err := rd.ReadString('\n')
-					if err != nil {
-						resp.Body.Close()
-						t.Fatal(err)
-					}
-					if strings.Contains(line, "before-refresh") {
-						break
-					}
-				}
-				return resp, rd
-			}
-			old, _ := connect(first, tc.body)
-			old.Body.Close()
-			fresh, reader := connect(other, "")
-			defer fresh.Body.Close()
-			retry, otherReader := connect(first, tc.body)
-			defer retry.Body.Close()
-			if id := old.Header.Get("X-Run-ID"); id == "" || id != fresh.Header.Get("X-Run-ID") || id != retry.Header.Get("X-Run-ID") {
-				t.Fatal("run changed")
-			}
-			release()
-			for _, rd := range []*bufio.Reader{reader, otherReader} {
-				tail, err := io.ReadAll(rd)
-				if err != nil || !strings.Contains(string(tail), "after-refresh") || !strings.Contains(string(tail), tc.final) {
-					t.Fatalf("incomplete live response %v %s", err, tail)
-				}
-			}
-			if a.calls.Load() != 1 || configured.Load() != 1 || started.Load() != 1 {
-				t.Fatalf("calls=%d configured=%d started=%d", a.calls.Load(), configured.Load(), started.Load())
-			}
-		})
-	}
-}
-
-func TestReplayFromRedisThenDatabase(t *testing.T) {
-	for _, tc := range protocols {
-		t.Run(tc.path, func(t *testing.T) {
-			srv := miniredis.RunT(t)
-			db := redis.NewClient(&redis.Options{Addr: srv.Addr()})
-			defer db.Close()
-			a := &testAgent{}
-			saved := make(chan *einoai.RunResult, 1)
-			var row *einoai.RunResult
-			reads := 0
-			h := httpapi.New(einoai.NewService(db), httpapi.Config{
-				Agent: a, Model: "test",
-				Configure: func(_ *http.Request, req *einoai.CreateRunRequest) error {
-					req.OnCompleted = func(_ context.Context, result *einoai.RunResult) error { saved <- result; return nil }
-					return nil
-				},
-				LoadLatest: func(ctx context.Context, sid string) (*einoai.RunResult, error) {
-					reads++
-					if sid != "s" {
-						t.Fatal(sid)
-					}
-					return row, nil
-				},
-			})
-			post := func(body string, headers ...string) *httptest.ResponseRecorder {
-				return send(h, "POST", tc.path, body, append([]string{"X-Session-ID", "s"}, headers...)...)
-			}
-			original := post(tc.body)
-			if original.Code != 200 || reads != 0 {
-				t.Fatal(original.Code, original.Body)
-			}
-			select {
-			case row = <-saved:
-			case <-time.After(2 * time.Second):
-				t.Fatal("missing hook")
-			}
-			// Simulate serializing only one turn. History must never enter the output.
-			row.Input = []*schema.Message{schema.UserMessage("hidden history")}
-			row.Messages = row.Input
-			data, err := json.Marshal(row)
-			if err != nil {
-				t.Fatal(err)
-			}
-			row = nil
-			if err = json.Unmarshal(data, &row); err != nil {
-				t.Fatal(err)
-			}
-			redisReplay := post("")
-			if redisReplay.Code != 200 || redisReplay.Body.String() != original.Body.String() || reads != 0 {
-				t.Fatal(redisReplay.Code, redisReplay.Body)
-			}
-			redisJSON := post("", "Accept", "application/json")
-			if tc.path != "/usechat/completions" && (redisJSON.Code != 200 || !json.Valid(redisJSON.Body.Bytes())) {
-				t.Fatal(redisJSON.Code, redisJSON.Body)
-			}
-			srv.FastForward(2 * time.Hour)
-			replay := post("")
-			if replay.Code != 200 || reads != 1 || !strings.HasPrefix(replay.Header().Get("Content-Type"), "text/event-stream") ||
-				!strings.Contains(replay.Body.String(), tc.final) || !strings.Contains(replay.Body.String(), "answer hi") || strings.Contains(replay.Body.String(), "hidden history") ||
-				replay.Header().Get("X-Run-ID") != row.Run.RunID {
-				t.Fatalf("snapshot %d %s", replay.Code, replay.Body)
-			}
-			if tc.path != "/usechat/completions" {
-				if strings.Contains(replay.Body.String(), "internal") || !strings.Contains(replay.Body.String(), `"total_tokens":5`) {
-					t.Fatal(replay.Body)
-				}
-				if got := post("", "Accept", "application/json"); got.Body.String() != redisJSON.Body.String() {
-					t.Fatalf("database JSON %s vs %s", got.Body, redisJSON.Body)
-				}
-			} else if !strings.Contains(replay.Body.String(), "reasoning-delta") {
-				t.Fatal(replay.Body)
-			}
-			if w := post("", "Last-Event-ID", "1"); w.Code != 409 {
-				t.Fatal(w.Code)
-			}
-			if a.calls.Load() != 1 {
-				t.Fatal("replay ran the model")
-			}
-		})
-	}
-}
-
-func TestRecoveryCannotStartNewTurn(t *testing.T) {
-	a := &testAgent{}
-	h, other := handlers(t, a)
-	const path = "/api/v1/responses"
-	post := func(body string, headers ...string) *httptest.ResponseRecorder {
-		return send(h, "POST", path, body, append([]string{"X-Session-ID", "s"}, headers...)...)
-	}
-	if w := send(h, "POST", path, ""); w.Code != 400 {
-		t.Fatal(w.Code)
-	}
-	if w := post(""); w.Code != 404 {
-		t.Fatal(w.Code)
-	}
-	if w := post("{}"); w.Code != 400 {
-		t.Fatal(w.Code)
-	}
-	for _, q := range []string{"result=true", "stream=true", "async=true"} {
-		if w := send(h, "POST", path+"?"+q, `{"input":"hi"}`); w.Code != 400 {
-			t.Fatal(w.Code)
-		}
-	}
-	if a.calls.Load() != 0 {
-		t.Fatal("created during invalid recovery")
-	}
-	first := post(`{"input":"first"}`)
-	if first.Code != 200 {
-		t.Fatal(first.Body)
-	}
-	if w := post(""); w.Body.String() != first.Body.String() {
-		t.Fatal(w.Body)
-	}
-	if w := send(other, "POST", "/api/usechat/completions", "", "X-Session-ID", "s"); w.Code != 409 {
-		t.Fatal(w.Code)
-	}
-	if w := post("", "Accept", "text/event-stream"); !strings.Contains(w.Body.String(), "response.completed") {
-		t.Fatal(w.Body)
-	}
-	next := post(`{"input":"second"}`)
-	if next.Code != 200 || !strings.Contains(next.Body.String(), "answer second") || next.Header().Get("X-Run-ID") == first.Header().Get("X-Run-ID") {
-		t.Fatal(next.Body)
-	}
-	if w := post(""); w.Body.String() != next.Body.String() {
-		t.Fatal(w.Body)
-	}
-	if w := post(`{"input":"retry"}`, "X-Run-ID", first.Header().Get("X-Run-ID")); w.Code != 404 {
-		t.Fatal(w.Code)
-	}
-	if w := send(h, "GET", "/api/sessions/s/runs/"+first.Header().Get("X-Run-ID"), ""); w.Code != 404 {
-		t.Fatal(w.Code)
-	}
-	if a.calls.Load() != 2 {
-		t.Fatal(a.calls.Load())
-	}
-}
-
-// The HTTP reader can release before the other process has observed the
-// stop. Wait for the worker context too, before closing its Redis client.
-func watchWorker(done chan struct{}) func(*http.Request, *einoai.CreateRunRequest) error {
-	return func(_ *http.Request, req *einoai.CreateRunRequest) error {
-		req.OnStarted = func(ctx context.Context, _ *einoai.RunInfo, _ []*schema.Message) error {
-			context.AfterFunc(ctx, func() { close(done) })
-			return nil
+func TestBoundariesAndLegacyRoutes(t *testing.T) {
+	a := &agent{}
+	h := handler(t, miniredis.RunT(t).Addr(), httpapi.Config{Agent: a, MaxBodyBytes: 256, Authorize: func(_ *http.Request, sid string) error {
+		if sid != "demo" {
+			return errors.New("internal details")
 		}
 		return nil
-	}
-}
-
-func checkWorkerStopped(t *testing.T, done <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("remote worker ignored stop")
-	}
-}
-
-func TestStopAndDeleteOrder(t *testing.T) {
-	db := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
-	defer db.Close()
-	svc := einoai.NewService(db)
-	var callbacks []string
-	var previous, active string
-	cfg := httpapi.Config{
-		Agent: &testAgent{},
-		AfterStop: func(ctx context.Context, sid, rid string) error {
-			if rid != active || sid != "s" {
-				t.Fatal(rid, sid)
+	}})
+	for _, path := range []string{"/usechat/completions", "/usechat/completions/demo/stream", "/v1/chat/completions", "/v1/responses", "/sessions/demo"} {
+		for _, m := range []string{"GET", "POST", "DELETE"} {
+			if m == "DELETE" && path == "/sessions/demo" {
+				continue
 			}
-			if _, err := svc.GetRunByID(ctx, sid, rid); !errors.Is(err, einoai.ErrRunNotFound) {
-				t.Fatal("stopped turn not removed", err)
+			if w := send(h, m, path, request); w.Code != 404 && w.Code != 405 {
+				t.Error("old route active", m, path, w.Code)
 			}
-			if latest, err := svc.LatestRun(ctx, sid); err != nil || latest == nil || latest.RunID != previous {
-				t.Fatal(latest, err)
-			}
-			callbacks = append(callbacks, "stop")
-			return nil
-		},
-		AfterDelete: func(ctx context.Context, sid string) error {
-			if latest, err := svc.LatestRun(ctx, sid); err != nil || latest != nil {
-				t.Fatal(latest, err)
-			}
-			if _, err := svc.GetRunByID(ctx, sid, previous); !errors.Is(err, einoai.ErrRunNotFound) {
-				t.Fatal("older turn not removed", err)
-			}
-			callbacks = append(callbacks, "delete")
-			return fmt.Errorf("private cleanup failure")
-		},
+		}
 	}
-	const path = "/v1/responses"
-	first := send(httpapi.New(svc, cfg), "POST", path, `{"input":"first"}`, "X-Session-ID", "s")
-	previous = first.Header().Get("X-Run-ID")
-	cfg.Agent = &testAgent{pause: true}
-	stopped := make(chan struct{})
-	cfg.Configure = watchWorker(stopped)
-	worker := httpapi.New(svc, cfg)
-	other := httpapi.New(einoai.NewService(db), cfg)
-	start := send(worker, "POST", path, `{"input":"next"}`, "X-Session-ID", "s")
-	active = start.Header().Get("X-Run-ID")
-	if start.Code != 409 || previous == "" || active == "" || active == previous {
-		t.Fatal(start.Code, start.Body)
-	}
-	if w := send(other, "DELETE", path, "", "X-Session-ID", "s", "X-Run-ID", previous); w.Code != 404 || len(callbacks) > 0 {
-		t.Fatal(w.Code)
-	}
-	if w := send(other, "DELETE", path, "", "X-Session-ID", "s"); w.Code != 202 {
-		t.Fatal(w.Code, w.Body)
-	}
-	if w := send(other, "POST", path, "", "X-Session-ID", "s"); w.Body.String() != first.Body.String() {
-		t.Fatal(w.Code, w.Body)
-	}
-	if w := send(other, "DELETE", "/sessions/s", ""); w.Code != 500 || strings.Contains(w.Body.String(), "private") {
-		t.Fatal(w.Code, w.Body)
-	}
-	checkWorkerStopped(t, stopped)
-	if fmt.Sprint(callbacks) != "[stop delete]" {
-		t.Fatal(callbacks)
-	}
-}
-
-func TestStorageErrorsNeverCreateOrExposeTurns(t *testing.T) {
-	db := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
-	defer db.Close()
-	svc := einoai.NewService(db)
-	a := &testAgent{}
-	var calls int
-	const path = "/v1/responses"
-	cfg := httpapi.Config{Agent: a,
-		Configure: func(_ *http.Request, req *einoai.CreateRunRequest) error {
-			req.OnStarted = func(context.Context, *einoai.RunInfo, []*schema.Message) error {
-				return errors.New("private write failure")
-			}
-			return nil
-		},
-		LoadLatest: func(_ context.Context, sid string) (*einoai.RunResult, error) {
-			calls++
-			switch sid {
-			case "missing":
-				return nil, nil
-			case "wrong":
-				return &einoai.RunResult{Run: &einoai.RunInfo{SessionID: "other", Status: einoai.RunStatusCompleted}, Output: []*schema.Message{schema.AssistantMessage("private", nil)}}, nil
-			default:
-				return nil, errors.New("private DB error")
-			}
-		},
-		AfterDelete: func(context.Context, string) error { t.Fatal("cleanup after Redis failure"); return nil },
-	}
-	h := httpapi.New(svc, cfg)
-	for sid, want := range map[string]int{"missing": 404, "wrong": 500, "error": 500} {
-		w := send(h, "POST", path, "", "X-Session-ID", sid)
-		if w.Code != want || strings.Contains(w.Body.String(), "private") {
+	for _, tc := range []struct {
+		body, sid string
+		status    int
+	}{
+		{"", "", 400}, {"", "demo", 404}, {"", "private", 403}, {request, "private", 400}, {request + "{}", "demo", 400},
+		{`{"threadId":"demo","runId":"a"}`, "demo", 400}, {`{"messages":[]}`, "", 400},
+		{request + strings.Repeat(" ", 256), "", 413},
+		{strings.Replace(request, "demo", "bad/id", 1), "", 400},
+	} {
+		if w := send(h, "POST", "/agent", tc.body, "X-Session-ID", tc.sid); w.Code != tc.status || strings.Contains(w.Body.String(), "internal details") {
 			t.Fatal(w.Code, w.Body)
 		}
 	}
-	if w := send(h, "POST", path, `{"input":"hi"}`, "X-Session-ID", "s"); w.Code != 500 || strings.Contains(w.Body.String(), "private") {
-		t.Fatal(w.Code, w.Body)
+	for _, headers := range [][]string{{"Last-Event-ID", "0"}, {"X-Run-ID", "a"}} {
+		if w := send(h, "POST", "/agent", request, headers...); w.Code != 400 {
+			t.Fatal(w.Code)
+		}
 	}
-	if a.calls.Load() != 0 || calls != 3 {
-		t.Fatal(a.calls.Load(), calls)
-	}
-	db.Close()
-	if w := send(h, "DELETE", "/sessions/s", ""); w.Code != 500 {
-		t.Fatal(w.Code)
-	}
-	if w := send(h, "POST", path, "", "X-Session-ID", "missing"); w.Code != 500 || calls != 3 {
-		t.Fatal(w.Code, calls)
+	if a.starts.Load() != 0 {
+		t.Fatal("invalid request ran agent")
 	}
 }
 
-func TestStopReleasesConnectedReaders(t *testing.T) {
-	for _, tc := range protocols {
-		t.Run(tc.path, func(t *testing.T) {
-			db := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
-			defer db.Close()
-			a := &liveAgent{release: make(chan struct{})}
-			defer close(a.release)
-			stopped := make(chan struct{})
-			config := httpapi.Config{Agent: a, Configure: watchWorker(stopped)}
-			server := httptest.NewServer(httpapi.New(einoai.NewService(db), config))
-			defer server.Close()
-			other := httpapi.New(einoai.NewService(db), config)
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			req, err := http.NewRequestWithContext(ctx, "POST", server.URL+tc.path, strings.NewReader(tc.body))
-			if err != nil {
-				t.Fatal(err)
+func TestDatabaseReplay(t *testing.T) {
+	cache := miniredis.RunT(t)
+	a := &agent{}
+	var saved *einoai.RunResult
+	results := make(chan *einoai.RunResult, 1)
+	loads := 0
+	h := handler(t, cache.Addr(), httpapi.Config{Agent: a, Configure: func(_ *http.Request, _ *agui.RunAgentInput, r *einoai.CreateRunRequest) error {
+		r.OnCompleted = func(_ context.Context, r *einoai.RunResult) error { results <- r; return nil }
+		return nil
+	}, LoadLatest: func(context.Context, string) (*einoai.RunResult, error) { loads++; return saved, nil }})
+	original := post(h, request).Body.String()
+	if got := post(h, "").Body.String(); got != original || loads != 0 {
+		t.Fatal(got)
+	}
+	select {
+	case result := <-results:
+		data, err := json.Marshal(result)
+		if err != nil || json.Unmarshal(data, &saved) != nil {
+			t.Fatal("cannot save history")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing history")
+	}
+	cache.FlushAll()
+	if w := send(h, "POST", "/agent", "", "X-Session-ID", "demo", "Last-Event-ID", "1"); w.Code != 409 {
+		t.Fatal(w.Code)
+	}
+	if got := post(h, "").Body.String(); got != original || loads != 2 || a.starts.Load() != 1 {
+		t.Fatal(got, original)
+	}
+}
+
+func TestStopDeleteAndInterruptTTL(t *testing.T) {
+	cache := miniredis.RunT(t)
+	db := redis.NewClient(&redis.Options{Addr: cache.Addr()})
+	defer db.Close()
+	ctx := t.Context()
+	svc := einoai.NewService(db, einoai.WithInterruptTTL(2*time.Hour), einoai.WithRedisTTL(time.Minute))
+	for _, action := range []string{"stop", "delete", "expire"} {
+		called := false
+		check := func(ctx context.Context, sid string) error {
+			called = true
+			if sid != "demo" || len(cache.Keys()) != 0 {
+				return errors.New("cleanup ran before Redis removal")
 			}
-			req.Header.Set("X-Session-ID", "stop")
-			res, err := server.Client().Do(req)
-			if err != nil {
-				t.Fatal(err)
+			return nil
+		}
+		h := httpapi.New(svc, httpapi.Config{Agent: &agent{pause: true}, AfterDelete: check, AfterStop: func(ctx context.Context, sid, run string) error { return check(ctx, sid) }})
+		id := interruptID(t, post(h, request))
+		cache.FastForward(time.Hour)
+		if r, err := svc.GetRun(ctx, "demo"); err != nil || r == nil || r.Interrupt == nil {
+			t.Fatal("expired during human wait", r, err)
+		}
+		switch action {
+		case "stop":
+			if w := send(h, "DELETE", "/agent", "", "X-Session-ID", "demo", "X-Run-ID", "stale"); w.Code != 404 {
+				t.Fatal(w.Code)
 			}
-			defer res.Body.Close()
-			reader := bufio.NewReader(res.Body)
-			for {
-				line, err := reader.ReadString('\n')
-				if err != nil {
-					t.Fatal(err)
-				}
-				if strings.Contains(line, "before-refresh") {
-					break
-				}
+			if w := send(h, "DELETE", "/agent", "", "X-Session-ID", "demo", "X-Run-ID", "one"); w.Code != 202 || !called {
+				t.Fatal(w.Code, w.Body)
 			}
-			if w := send(other, "DELETE", tc.path, "", "X-Session-ID", "stop"); w.Code != 202 {
-				t.Fatal(w.Body)
+		case "delete":
+			if w := send(h, "DELETE", "/sessions/demo", ""); w.Code != 202 || !called {
+				t.Fatal(w.Code, w.Body)
 			}
-			tail, err := io.ReadAll(reader)
-			checkWorkerStopped(t, stopped)
-			marker := map[string]string{"/usechat/completions": `"type":"abort"`, "/v1/chat/completions": `"error"`, "/v1/responses": `"status":"cancelled"`}[tc.path]
-			if err != nil || !strings.Contains(string(tail), marker) || strings.Contains(string(tail), "unexpected EOF") {
-				t.Fatal(err, string(tail))
+		case "expire":
+			cache.FastForward(2 * time.Hour)
+		}
+		if len(cache.Keys()) != 0 || post(h, "").Code != 404 || post(h, reply("next", id, "true")).Code != 409 {
+			t.Fatal("stale checkpoint", cache.Keys())
+		}
+	}
+}
+
+func TestDatabaseReplayAfterInterrupt(t *testing.T) {
+	cache := miniredis.RunT(t)
+	results := make(chan *einoai.RunResult, 1)
+	var saved *einoai.RunResult
+	a := &agent{pause: true}
+	h := handler(t, cache.Addr(), httpapi.Config{
+		Agent: a,
+		Configure: func(_ *http.Request, _ *agui.RunAgentInput, req *einoai.CreateRunRequest) error {
+			req.OnCompleted = func(_ context.Context, r *einoai.RunResult) error { results <- r; return nil }
+			return nil
+		},
+		LoadLatest: func(context.Context, string) (*einoai.RunResult, error) { return saved, nil },
+	})
+	id := interruptID(t, post(h, request))
+	if w := post(h, reply("two", id, "true")); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	select {
+	case saved = <-results:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing completion")
+	}
+	cache.FlushAll()
+	w := post(h, "")
+	body := w.Body.String()
+	if w.Code != 200 || strings.Count(body, "TEXT_MESSAGE_START") != 2 || strings.Count(body, "TEXT_MESSAGE_END") != 2 ||
+		!strings.Contains(body, "received hello") || !strings.Contains(body, "reply true") || strings.Contains(body, "Continue?") ||
+		strings.Count(body, "ACTIVITY_SNAPSHOT") != 1 || a.starts.Load() != 1 || a.resumes.Load() != 1 {
+		t.Fatal(w.Code, body)
+	}
+}
+
+func TestMissingCheckpointIsNotRestarted(t *testing.T) {
+	cache := miniredis.RunT(t)
+	db := redis.NewClient(&redis.Options{Addr: cache.Addr()})
+	defer db.Close()
+	ctx := t.Context()
+	a := &agent{pause: true}
+	svc := einoai.NewService(db)
+	h := httpapi.New(svc, httpapi.Config{Agent: a})
+	id := interruptID(t, post(h, request))
+	run, err := svc.GetRun(ctx, "demo")
+	if err != nil || run == nil {
+		t.Fatal(err, run)
+	}
+	for _, key := range cache.Keys() {
+		if strings.HasSuffix(key, ":meta") {
+			if n, err := db.HDel(ctx, key, "cp:"+run.RunID).Result(); err != nil || n != 1 {
+				t.Fatal(n, err)
 			}
-		})
+		}
+	}
+	if w := post(h, reply("two", id, "true")); w.Code != 409 || a.starts.Load() != 1 || a.resumes.Load() != 0 {
+		t.Fatal(w.Code, w.Body)
+	}
+	if interruptID(t, post(h, "")) != id {
+		t.Fatal("failed claim consumed the pause")
 	}
 }

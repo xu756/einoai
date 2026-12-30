@@ -39,12 +39,35 @@ func agenticInput(input []*schema.Message) ([]*schema.AgenticMessage, error) {
 				a.ContentBlocks = append(a.ContentBlocks, schema.NewContentBlock(&schema.FunctionToolCall{CallID: call.ID, Name: call.Function.Name, Arguments: call.Function.Arguments}))
 			}
 		case schema.Tool:
-			if len(m.UserInputMultiContent) > 0 {
-				return nil, fmt.Errorf("message %d: only text tool outputs are supported", i)
+			result := &schema.FunctionToolResult{CallID: m.ToolCallID, Name: m.ToolName}
+			if m.Content != "" || len(m.UserInputMultiContent) == 0 {
+				result.Content = append(result.Content, &schema.FunctionToolResultContentBlock{
+					Type: schema.FunctionToolResultContentBlockTypeText, Text: &schema.UserInputText{Text: m.Content},
+				})
 			}
-			result := &schema.FunctionToolResult{CallID: m.ToolCallID, Name: m.ToolName, Content: []*schema.FunctionToolResultContentBlock{
-				{Type: schema.FunctionToolResultContentBlockTypeText, Text: &schema.UserInputText{Text: m.Content}},
-			}}
+			for _, p := range m.UserInputMultiContent {
+				block, err := inputBlock(p)
+				if err != nil {
+					return nil, fmt.Errorf("tool message %d: %w", i, err)
+				}
+				part := &schema.FunctionToolResultContentBlock{
+					Text: block.UserInputText, Image: block.UserInputImage, Audio: block.UserInputAudio,
+					Video: block.UserInputVideo, File: block.UserInputFile,
+				}
+				switch {
+				case part.Text != nil:
+					part.Type = schema.FunctionToolResultContentBlockTypeText
+				case part.Image != nil:
+					part.Type = schema.FunctionToolResultContentBlockTypeImage
+				case part.Audio != nil:
+					part.Type = schema.FunctionToolResultContentBlockTypeAudio
+				case part.Video != nil:
+					part.Type = schema.FunctionToolResultContentBlockTypeVideo
+				case part.File != nil:
+					part.Type = schema.FunctionToolResultContentBlockTypeFile
+				}
+				result.Content = append(result.Content, part)
+			}
 			a = &schema.AgenticMessage{Role: schema.AgenticRoleTypeUser, ContentBlocks: []*schema.ContentBlock{schema.NewContentBlock(result)}}
 		default:
 			return nil, fmt.Errorf("message %d: unsupported role %q", i, m.Role)
@@ -70,6 +93,12 @@ func inputBlock(p schema.MessageInputPart) (*schema.ContentBlock, error) {
 	case p.Image != nil:
 		v := p.Image
 		return schema.NewContentBlock(&schema.UserInputImage{URL: value(v.URL), Base64Data: value(v.Base64Data), FileID: value(v.FileID), MIMEType: v.MIMEType, Detail: v.Detail}), nil
+	case p.Audio != nil:
+		v := p.Audio
+		return schema.NewContentBlock(&schema.UserInputAudio{URL: value(v.URL), Base64Data: value(v.Base64Data), FileID: value(v.FileID), MIMEType: v.MIMEType}), nil
+	case p.Video != nil:
+		v := p.Video
+		return schema.NewContentBlock(&schema.UserInputVideo{URL: value(v.URL), Base64Data: value(v.Base64Data), FileID: value(v.FileID), MIMEType: v.MIMEType}), nil
 	case p.File != nil:
 		v := p.File
 		return schema.NewContentBlock(&schema.UserInputFile{URL: value(v.URL), Base64Data: value(v.Base64Data), FileID: value(v.FileID), MIMEType: v.MIMEType, Name: v.Name}), nil

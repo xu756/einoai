@@ -1,53 +1,73 @@
-# 在 Gin 中接入 einoai
+# 用 Gin 挂载 AG-UI
 
-这个示例是独立 Go 模块。Gin 负责路由和中间件，`httpapi.New` 负责协议解析、SSE 输出和会话管理，三个入口共用同一个 Eino Agent 和 Redis 服务。主模块不依赖 Gin。
+这个目录是独立的 Go 模块。`go.mod` 用 `replace github.com/xu756/einoai => ../..` 联调本地源码。根模块无需引入 Gin 或指定模型厂商。
 
-## 本地运行
+## 启动
 
-准备 Go 1.25+ 和 Redis，在仓库根目录执行以下命令。
+从仓库根目录运行以下命令。
 
 ```sh
 cd cmd/server
 cp .env.example .env
-# 在 .env 中填写 OPENAI_API_KEY、OPENAI_BASE_URL、MODEL_NAME 和 Redis 配置
+# 编辑 .env 后启动
 go run .
 ```
 
-`OPENAI_PROTOCOL=chat` 和 `OPENAI_PROTOCOL=responses` 分别选择 Eino 的两种上游模型适配器。两种配置都会注册 useChat、Chat Completions 和 Responses。示例未启用身份认证，请在本地运行。
+| 配置 | 默认值或用途 |
+| --- | --- |
+| `HTTP_ADDR` | `127.0.0.1:8080` |
+| `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`MODEL_NAME` | 模型服务密钥、API 基址和模型名。在 `.env` 填写 |
+| `OPENAI_PROTOCOL` | `chat` 使用 Eino ChatModel，`responses` 使用 Eino Agentic Responses 模型 |
+| `ENABLE_CONFIRM_TOOL` | `false`，改为 `true` 注册演示审批的 `confirm` 工具 |
+| `REDIS_ADDR`、`REDIS_PASSWORD`、`REDIS_DB` | 默认连接 `127.0.0.1:6379` 的 DB 1 |
+| `RUN_TIMEOUT` | `10m`，每段 Agent 的执行上限 |
+| `INTERRUPT_TTL` | `24h`，待审批状态及检查点保留时间 |
+| `REDIS_TTL` | `1h`，运行数据的常规保留时间 |
 
-另开一个终端验证服务。首个请求只检查 Gin，第二个请求会调用配置的模型。
+`OPENAI_PROTOCOL` 只决定 [main.go](main.go) 如何构造 Eino Agent。前端始终调用 `/api/agent`。使用自建 Agent 的项目可直接传入 `httpapi.Config{Agent: myAgent}`，无需复制模型初始化代码。
+
+## 试一次审批
+
+打开 `ENABLE_CONFIRM_TOOL=true`，在另一个终端执行以下命令。
 
 ```sh
-curl http://localhost:8080/ping
-
-url=http://localhost:8080/api/v1/responses
-curl -N "$url" -H 'Content-Type: application/json' -H 'X-Session-ID: demo' \
-  -d '{"input":"介绍一下 Gin","stream":true}'
-
-# 中途按 Ctrl+C 关闭订阅后，用相同会话重新订阅
-curl -N -X POST "$url" -H 'X-Session-ID: demo'
+curl http://127.0.0.1:8080/ping
+url=http://127.0.0.1:8080/api/agent
+curl -N "$url" -H 'Content-Type: application/json' \
+  -d '{"threadId":"approval-demo","runId":"r1","messages":[{"id":"q","role":"user","content":"请调用 confirm 工具询问我是否继续，收到确认后再回答。"}]}'
 ```
 
-## 接入已有项目
+模型调用 `confirm` 时，[tool.go](tool.go) 中的工具会触发 Eino 中断。读取最后的 `RUN_FINISHED.outcome.interrupts[0].id`。此时可以重启服务，只需保持 Redis、模型配置和工具定义一致。
 
-将 [router.go](router.go) 的 `mountEino` 函数复制到项目的路由包，使用项目已有的 Gin 分组、Redis 客户端和 Eino Agent。下面的 `api` 可以是已经挂载身份认证中间件的 `router.Group("/api")`。
+```sh
+# 模拟刷新，恢复审批框
+curl -N -X POST "$url" -H 'X-Session-ID: approval-demo'
+
+# 将值换成刚才的中断 ID
+interrupt_id='替换为中断ID'
+curl -N "$url" -H 'Content-Type: application/json' \
+  -d '{"threadId":"approval-demo","runId":"r2","messages":[],"resume":[{"interruptId":"'"$interrupt_id"'","status":"resolved","payload":true}]}'
+```
+
+工具通过 `tool.GetResumeContext[bool]` 获取答复。`true` 表示同意，`false` 表示拒绝。示例只返回决定，不产生外部业务副作用。是否真的进入审批取决于模型是否发起工具调用。可用 `go test -run TestConfirmationToolRoundTrip -v .` 在本地确定性地验证中断和恢复。
+
+## 加到已有 Gin 项目
+
+[router.go](router.go) 的 `mountEino` 接收现有路由组、一个共享的 `ResumableService` 和业务配置。`gin.WrapH` 保留完整 URL 路径和响应刷新能力，其他业务接口可以继续使用同一个路由组。
 
 ```go
-func registerAI(api *gin.RouterGroup, db *redis.Client, agent adk.Agent) {
-    svc := einoai.NewService(db)
-    mountEino(api, svc, httpapi.Config{Agent: agent})
-}
+svc := einoai.NewService(db)
+group := router.Group("/api", authMiddleware)
+mountEino(group, svc, httpapi.Config{
+    Agent: agent,
+    Authorize: checkThreadOwner,
+    Configure: bindBusinessHooks,
+    LoadLatest: loadLatestCompleted,
+    AfterStop: removeStoppedTurn,
+    AfterDelete: removeConversation,
+})
 ```
 
-- 在应用启动时创建一次服务。使用 typed agent 时改填 `AgenticAgent`。完整的模型和工具初始化见 [main.go](main.go) 与 [tool.go](tool.go)。
-- `mountEino` 用 `api.BasePath()` 设置前缀，只挂载需要的路径，保留同组其他业务路由。直接用 `gin.WrapH` 传递原始请求，避免提前读取请求体或缓存 SSE。
-- 多用户项目可在 Gin 中间件中将已验证的身份写入 `c.Request.Context()`，再由 `Config.Authorize` 检查会话归属。见[分组与权限测试](router_test.go)。后台运行可能持续到 HTTP 连接关闭之后，回调中不要持有 `*gin.Context`。
-- `go.mod` 中的 `replace github.com/xu756/einoai => ../..` 用于本仓库联调。独立项目在自己的模块里引用包含这些接口的 einoai 版本即可。
+示例中的认证和业务回调由主项目提供，签名见 [httpapi.Config](../../httpapi/handler.go)。在 Gin 中间件把已认证身份写入 `c.Request.Context()`，异步回调应使用已提取的值，避免持有会被复用的 `*gin.Context`。
 
-## 人工确认和恢复
-
-设置 `ENABLE_CONFIRM_TOOL=true` 后，Agent 可调用 `confirm` 工具。同步 OpenAI 请求遇到暂停会返回 HTTP 409 和 `run_interrupted`。用 `GET /api/sessions/{session}` 读取 `run.interrupt`，在用户作出决定后向同一地址 POST `interrupt_id` 和 `targets`，再向原协议地址发空 POST 读取结果。示例工具的目标值为布尔值。完整请求和各协议的流式行为见 [HTTP API](../../docs/api.md)。
-
-## 验证
-
-在 `cmd/server` 目录执行 `go test ./...`。测试通过本地模型模拟服务和内存 Redis 运行，无需 API 密钥。覆盖三种入口、SDK 流式调用、人工确认、会话回放与删除。仓库根目录的 `go test ./...` 只测试主模块。
+演示服务默认只监听本机，未接入业务鉴权和历史数据库。对外部署前配置认证、会话归属校验和 Redis 访问控制。更多示例见[接口文档](../../docs/api.md)。

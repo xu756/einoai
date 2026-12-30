@@ -223,7 +223,7 @@ func TestAssignSessionMessageIDsPreservesExistingIDs(t *testing.T) {
 		t.Fatalf("generated ID missing: %#v", messages[1].Extra)
 	}
 	if messages[2].Extra[sessionMessageIDExtraKey] != "ui_1" {
-		t.Fatalf("AI SDK ID was not preserved: %#v", messages[2].Extra)
+		t.Fatalf("UI message ID was not preserved: %#v", messages[2].Extra)
 	}
 }
 

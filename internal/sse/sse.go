@@ -1,58 +1,39 @@
-// Package sse encodes complete frames. A single run event may produce several
-// frames, so only the final wire encoder can assign a precise resume cursor.
+// Package sse writes AG-UI JSON frames with an optional replay cursor.
 package sse
 
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 )
 
-func Headers(h http.Header) {
+type Writer struct {
+	w           http.ResponseWriter
+	after, next int64
+}
+
+func New(w http.ResponseWriter, after int64) *Writer {
+	h := w.Header()
 	h.Set("Content-Type", "text/event-stream; charset=utf-8")
 	h.Set("Cache-Control", "no-store, no-transform")
 	h.Set("X-Accel-Buffering", "no")
+	return &Writer{w: w, after: after}
 }
 
-type cursorWriter struct {
-	io.Writer
-	next, after int64
-}
-
-// WithCursor numbers frames from zero and discards the already delivered
-// prefix. Replaying the encoder rebuilds tool, content and usage state.
-func WithCursor(w io.Writer, after int64) io.Writer { return &cursorWriter{Writer: w, after: after} }
-
-func Write(w io.Writer, flush func(), event string, payload any) error {
-	var id string
-	if c, ok := w.(*cursorWriter); ok {
-		n := c.next
-		c.next++
-		if n <= c.after {
-			return nil
-		}
-		id = fmt.Sprintf("id: %d\n", n)
-		w = c.Writer
+// Count even the previous exchanges suppressed during a resume, keeping
+// cursors stable across both incremental and whole-task replay.
+func (s *Writer) Write(value any, visible bool) error {
+	id := s.next
+	s.next++
+	if !visible || id <= s.after {
+		return nil
 	}
-	var data []byte
-	if payload == nil {
-		data = []byte("[DONE]")
-	} else {
-		b, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-		data = b
-	}
-	if event != "" {
-		event = "event: " + event + "\n"
-	}
-	if _, err := fmt.Fprintf(w, "%s%sdata: %s\n\n", id, event, data); err != nil {
+	data, err := json.Marshal(value)
+	if err != nil {
 		return err
 	}
-	if flush != nil {
-		flush()
+	if _, err = fmt.Fprintf(s.w, "id: %d\ndata: %s\n\n", id, data); err != nil {
+		return err
 	}
-	return nil
+	return http.NewResponseController(s.w).Flush()
 }

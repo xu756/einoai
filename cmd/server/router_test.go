@@ -40,14 +40,10 @@ func TestMountUnderExistingGinGroup(t *testing.T) {
 		want              int
 	}{
 		{"GET", "/v1/models", "", 200},
-		{"GET", "/usechat/completions/mine/stream", "", 204},
-		{"GET", "/usechat/completions/other/stream", "", 403},
-		{"GET", "/sessions/mine", "", 200},
-		{"POST", "/sessions/other", "", 403},
+		{"POST", "/agent", "mine", 404},
+		{"POST", "/agent", "other", 403},
+		{"DELETE", "/agent", "other", 403},
 		{"DELETE", "/sessions/other", "", 403},
-		{"DELETE", "/usechat/completions", "other", 403},
-		{"DELETE", "/v1/chat/completions", "other", 403},
-		{"DELETE", "/v1/responses", "other", 403},
 	} {
 		req := httptest.NewRequest(tc.method, "/app/ai"+tc.path, nil)
 		if tc.sid != "" {

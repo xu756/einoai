@@ -39,7 +39,7 @@ func ReplayResult(ctx context.Context, result *RunResult) (EventStream, error) {
 	run := result.Run
 	stream := &resultStream{created: run.CreatedAt}
 	model, _ := run.Metadata["model"].(string)
-	if _, err := stream.appendEvent(ctx, run.SessionID, run.RunID, EventRunCreated, RunCreatedData{Model: model}); err != nil {
+	if _, err := stream.appendEvent(ctx, run.SessionID, run.RunID, EventRunCreated, RunCreatedData{Model: model, ExchangeID: run.ExchangeID}); err != nil {
 		return nil, err
 	}
 	if result.ModelResponseID != "" {
@@ -48,10 +48,10 @@ func ReplayResult(ctx context.Context, result *RunResult) (EventStream, error) {
 		}
 	}
 	b := newRunEventBuilder(stream, run.SessionID, run.RunID)
-	chunks := result.UIChunks
+	chunks := result.UIEvents
 	for i := 0; i <= len(result.Output); i++ {
 		for len(chunks) > 0 && chunks[0].Before == i {
-			if _, err := stream.appendEvent(ctx, run.SessionID, run.RunID, EventUIChunk, chunks[0]); err != nil {
+			if _, err := stream.appendEvent(ctx, run.SessionID, run.RunID, EventUI, chunks[0]); err != nil {
 				return nil, err
 			}
 			chunks = chunks[1:]
@@ -66,12 +66,21 @@ func ReplayResult(ctx context.Context, result *RunResult) (EventStream, error) {
 		if err := b.writeMessage(ctx, cloneMessage(msg)); err != nil {
 			return nil, err
 		}
+		step := b.stepIndex
 		if err := b.endMessage(ctx); err != nil {
 			return nil, err
 		}
+		// Each saved assistant message is complete. A human pause may have
+		// separated adjacent messages without an intervening tool call.
+		if msg.Role == schema.Assistant && b.stepIndex == step && i+1 < len(result.Output) {
+			if err := b.closeOpenBlocks(ctx); err != nil {
+				return nil, err
+			}
+			b.advanceStep()
+		}
 	}
 	if len(chunks) > 0 {
-		return nil, errors.New("invalid saved UI chunk offset")
+		return nil, errors.New("invalid saved UI event offset")
 	}
 	if err := b.closeOpenBlocks(ctx); err != nil {
 		return nil, err

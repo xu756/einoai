@@ -11,7 +11,7 @@ import (
 )
 
 type runEventBuilder struct {
-	uiChunks        []UIChunkData
+	uiEvents        []UIRecord
 	modelResponseID string
 
 	sink             eventSink

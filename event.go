@@ -13,7 +13,7 @@ type EventType string
 
 const (
 	EventModelResponse EventType = "model_response"
-	EventUIChunk       EventType = "ui_chunk"
+	EventUI            EventType = "ui_event"
 
 	EventRunCreated     EventType = "run_created"
 	EventRunStarted     EventType = "run_started"
@@ -53,7 +53,8 @@ type ModelResponseData struct {
 
 // RunCreatedData carries stable settings for protocol replay.
 type RunCreatedData struct {
-	Model string `json:"model,omitempty"`
+	Model      string `json:"model,omitempty"`
+	ExchangeID string `json:"exchange_id,omitempty"`
 }
 
 // TextData carries text block ids and deltas.

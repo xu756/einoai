@@ -41,10 +41,11 @@ func main() {
 	}()
 	svc := einoai.NewService(rdb,
 		einoai.WithRedisTTL(envDuration("REDIS_TTL", einoai.DefaultRedisTTL)),
+		einoai.WithInterruptTTL(envDuration("INTERRUPT_TTL", einoai.DefaultInterruptTTL)),
 		einoai.WithRunTimeout(envDuration("RUN_TIMEOUT", einoai.DefaultRunTimeout)),
 	)
 	server := &http.Server{
-		Addr:              envOr("HTTP_ADDR", ":8080"),
+		Addr:              envOr("HTTP_ADDR", "127.0.0.1:8080"),
 		Handler:           newRouter(svc, cfg),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -53,7 +54,8 @@ func main() {
 }
 
 func serverConfig(ctx context.Context) (httpapi.Config, error) {
-	cfg := httpapi.Config{Model: os.Getenv("MODEL_NAME")}
+	var cfg httpapi.Config
+	modelName := os.Getenv("MODEL_NAME")
 	key, base := os.Getenv("OPENAI_API_KEY"), os.Getenv("OPENAI_BASE_URL")
 	var tools adk.ToolsConfig
 	if os.Getenv("ENABLE_CONFIRM_TOOL") == "true" {
@@ -65,7 +67,7 @@ func serverConfig(ctx context.Context) (httpapi.Config, error) {
 	}
 	switch protocol := envOr("OPENAI_PROTOCOL", "chat"); protocol {
 	case "chat":
-		model, err := openaimodel.NewChatModel(ctx, &openaimodel.ChatModelConfig{APIKey: key, BaseURL: base, Model: cfg.Model})
+		model, err := openaimodel.NewChatModel(ctx, &openaimodel.ChatModelConfig{APIKey: key, BaseURL: base, Model: modelName})
 		if err != nil {
 			return cfg, err
 		}
@@ -73,7 +75,7 @@ func serverConfig(ctx context.Context) (httpapi.Config, error) {
 		return cfg, err
 	case "responses":
 		store := false
-		model, err := agenticopenai.NewResponsesModel(ctx, &agenticopenai.ResponsesConfig{APIKey: key, BaseURL: base, Model: cfg.Model, Store: &store})
+		model, err := agenticopenai.NewResponsesModel(ctx, &agenticopenai.ResponsesConfig{APIKey: key, BaseURL: base, Model: modelName, Store: &store})
 		if err != nil {
 			return cfg, err
 		}

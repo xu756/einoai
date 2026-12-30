@@ -2,20 +2,19 @@ package httpapi
 
 import (
 	"errors"
-	"mime"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"github.com/xu756/einoai"
+	"github.com/xu756/einoai/agui"
 )
 
 func matchesRun(r *http.Request, run *einoai.RunInfo) bool {
 	expected := r.Header.Get("X-Run-ID")
-	return expected == "" || expected == run.RunID
+	return expected == "" || expected == run.ExchangeID
 }
 
-func (h handler) recoverTurn(w http.ResponseWriter, r *http.Request, sid, protocol string, after int64, requested *bool) {
+func (h handler) recoverTurn(w http.ResponseWriter, r *http.Request, sid string, after int64) {
 	ctx := r.Context()
 	run, err := h.svc.LatestRun(ctx, sid)
 	if err != nil {
@@ -46,25 +45,15 @@ func (h handler) recoverTurn(w http.ResponseWriter, r *http.Request, sid, protoc
 		failure(w, einoai.ErrRunNotFound)
 		return
 	}
-	h.attach(w, r, run, protocol, requested, after, saved)
+	h.attach(w, r, run, after, true, saved)
 }
 
-func (h handler) attach(w http.ResponseWriter, r *http.Request, run *einoai.RunInfo, protocol string, requested *bool, after int64, saved *einoai.RunResult) {
-	f, err := savedFormat(run.Metadata)
-	if err != nil || f.protocol != protocol {
-		// AI SDK exposes tool and reasoning events. A different wire adapter
-		// must not make those visible on a Chat or Responses turn.
-		writeError(w, http.StatusConflict, errors.New("use the original protocol for this turn"))
+func (h handler) attach(w http.ResponseWriter, r *http.Request, run *einoai.RunInfo, after int64, history bool, saved *einoai.RunResult) {
+	if run.ExchangeID == "" || run.Metadata["protocol"] != "ag-ui" {
+		writeError(w, http.StatusConflict, errors.New("not an AG-UI run"))
 		return
 	}
-	if requested != nil {
-		f.stream = *requested
-	} else if protocol != ui {
-		f.stream = preferStream(r.Header.Get("Accept"), f.stream)
-	}
-	if after >= 0 {
-		f.stream = true
-	}
+	var err error
 	var events einoai.EventStream
 	if saved != nil {
 		events, err = einoai.ReplayResult(r.Context(), saved)
@@ -75,51 +64,21 @@ func (h handler) attach(w http.ResponseWriter, r *http.Request, run *einoai.RunI
 		failure(w, err)
 		return
 	}
-	h.headers(w, run)
-	h.render(w, r, run, f, after, events)
+	defer events.Close()
+	w.Header().Set("X-Session-ID", run.SessionID)
+	w.Header().Set("X-Run-ID", run.ExchangeID)
+	// Once the stream starts only AG-UI terminal events can report errors.
+	_ = agui.WriteStream(r.Context(), w, run, events, after, history, h.config.Visibility)
 }
 
-// Browsers normally send */*. Preserve the original representation unless
-// the client explicitly asks for SSE or JSON on an empty POST.
-func preferStream(accept string, original bool) bool {
-	best := 0.0
-	for _, part := range strings.Split(accept, ",") {
-		kind, params, err := mime.ParseMediaType(strings.TrimSpace(part))
-		if err != nil || (kind != "text/event-stream" && kind != "application/json") {
-			continue
-		}
-		q := 1.0
-		if raw, ok := params["q"]; ok {
-			q, err = strconv.ParseFloat(raw, 64)
-			if err != nil || q > 1 {
-				continue
-			}
-		}
-		if q > best {
-			best = q
-			original = kind == "text/event-stream"
-		}
+func cursor(r *http.Request) (int64, error) {
+	raw := r.Header.Get("Last-Event-ID")
+	if raw == "" {
+		return -1, nil
 	}
-	return original
-}
-
-// DefaultChatTransport probes only for active UI streams. Unlike an empty
-// POST, this must not resurrect an already completed assistant message.
-func (h handler) reconnectUI(w http.ResponseWriter, r *http.Request) {
-	after, err := cursor(r)
-	if err != nil {
-		invalid(w, err)
-		return
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 0 {
+		return 0, errors.New("expected a non-negative SSE frame number")
 	}
-	run, err := h.svc.GetRun(r.Context(), r.PathValue("session"))
-	if err != nil {
-		failure(w, err)
-		return
-	}
-	if run == nil || run.Metadata["protocol"] != ui || !matchesRun(r, run) {
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	h.attach(w, r, run, ui, nil, after, nil)
+	return n, nil
 }

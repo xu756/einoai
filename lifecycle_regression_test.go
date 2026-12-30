@@ -255,7 +255,7 @@ func TestRedisPauseAcrossInstances(t *testing.T) {
 	if err != nil || current == nil || current.Interrupt == nil {
 		t.Fatalf("missing interrupt: %v %v", current, err)
 	}
-	answer := ResumeRequest{InterruptID: current.Interrupt.ID, Targets: map[string]any{}}
+	answer := ResumeRequest{InterruptID: current.Interrupt.ID, Targets: map[string]any{}, Execution: req}
 	for id := range current.Interrupt.Targets {
 		answer.Targets[id] = true
 	}
@@ -371,47 +371,50 @@ func TestTerminalRacePublishesOneOutcome(t *testing.T) {
 	}
 }
 
-func TestInterruptedRunExpiresAtRunTimeout(t *testing.T) {
+func TestPauseReleasesWorkerAndSurvivesRunTimeout(t *testing.T) {
 	store, cleanup := newTestRedisStore(t)
 	defer cleanup()
-	svc := NewService(store.rdb, WithRunTimeout(500*time.Millisecond))
-	results := make(chan *RunResult, 1)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	run, err := svc.CreateRun(ctx, CreateRunRequest{
-		SessionID: "s", Messages: []*schema.Message{schema.UserMessage("hi")}, Agent: lifecycleAgent{paused: true},
-		OnTerminated: func(_ context.Context, result *RunResult) error { results <- result; return nil },
-	})
+	worker := newService(store.rdb, serviceOptions{runTimeout: 350 * time.Millisecond, interruptTTL: time.Hour})
+	req := CreateRunRequest{SessionID: "s", Agent: lifecycleAgent{paused: true}, Messages: []*schema.Message{schema.UserMessage("hi")}}
+	run, err := worker.CreateRun(ctx, req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	events, err := svc.SubscribeEvents(ctx, SubscribeRequest{SessionID: "s", RunID: run.RunID})
+	events, err := worker.SubscribeEvents(ctx, SubscribeRequest{SessionID: "s", RunID: run.RunID})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer events.Close()
-	var pause Interrupt
-	for pause.ID == "" {
-		event, err := events.Next(ctx)
+	for {
+		ev, err := events.Next(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if event.Type == EventInterrupted {
-			pause, _ = DecodeEventData[Interrupt](event)
+		if ev.Type == EventInterrupted {
+			break
 		}
 	}
-	select {
-	case <-ctx.Done():
-		t.Fatal("waiting for approval outlived run timeout")
-	case result := <-results:
-		if result.Run.Status != RunStatusFailed || result.Run.Error != context.DeadlineExceeded.Error() {
-			t.Fatal(result.Run)
-		}
+	worker.runMu.Lock()
+	n := len(worker.runCancels)
+	worker.runMu.Unlock()
+	if n != 0 {
+		t.Fatal("paused worker is still running")
 	}
-	if err := svc.ResumeRun(ctx, "s", run.RunID, ResumeRequest{InterruptID: pause.ID}); !errors.Is(err, ErrNotInterrupted) {
+	time.Sleep(400 * time.Millisecond)
+	other := NewService(store.rdb)
+	current, err := other.GetRun(ctx, "s")
+	if err != nil || current == nil || current.Interrupt == nil {
+		t.Fatal(current, err)
+	}
+	if err = other.ResumeRun(ctx, "s", run.RunID, ResumeRequest{InterruptID: current.Interrupt.ID, Execution: req}); !errors.Is(err, ErrInvalidTarget) {
 		t.Fatal(err)
 	}
-	if current, err := svc.GetRun(ctx, "s"); err != nil || current != nil {
-		t.Fatal(current, err)
+	if err = other.StopRun(ctx, "s", run.RunID); err != nil {
+		t.Fatal(err)
+	}
+	if store.rdb.Exists(ctx, runMetaKey("s", run.RunID)).Val() != 0 {
+		t.Fatal("checkpoint survived stop")
 	}
 }

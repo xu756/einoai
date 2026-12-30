@@ -1,6 +1,7 @@
 {
+  "private": true,
   "dependencies": {
-    "ai": "7.1.23",
-    "openai": "7.82.1"
+    "@ag-ui/client": "1.0.9",
+    "@ag-ui/core": "1.0.9"
   }
 }

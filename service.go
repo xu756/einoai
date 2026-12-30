@@ -26,6 +26,7 @@ const (
 type service struct {
 	store               *redisStore
 	runTimeout          time.Duration
+	interruptTTL        time.Duration
 	completionErrorHook CompletionErrorHandler
 
 	runMu       sync.Mutex
@@ -44,6 +45,7 @@ func newService(db *redis.Client, opts serviceOptions) *service {
 	return &service{
 		store:               newRedisStore(db, opts.redisTTL),
 		runTimeout:          opts.runTimeout,
+		interruptTTL:        opts.interruptTTL,
 		completionErrorHook: opts.completionErrorHook,
 		runCancels:          make(map[string]context.CancelFunc),
 		deletedRuns:         make(map[string]struct{}),
@@ -84,10 +86,14 @@ func (s *service) CreateRun(ctx context.Context, req CreateRunRequest) (*RunInfo
 	}
 
 	run := &RunInfo{
-		SessionID: req.SessionID,
-		RunID:     newRunID(),
-		Status:    RunStatusQueued,
-		Metadata:  cloneAnyMap(req.Metadata),
+		SessionID:  req.SessionID,
+		RunID:      newRunID(),
+		ExchangeID: req.ExchangeID,
+		Status:     RunStatusQueued,
+		Metadata:   cloneAnyMap(req.Metadata),
+	}
+	if run.ExchangeID == "" {
+		run.ExchangeID = run.RunID
 	}
 	assignSessionMessageIDs(snapshotMessages, run.RunID, "input")
 
@@ -103,7 +109,7 @@ func (s *service) CreateRun(ctx context.Context, req CreateRunRequest) (*RunInfo
 	// Use the exact same origin timestamp for Redis and database replays.
 	if _, err := s.store.appendEvent(detachContext(ctx), RunEvent{
 		SessionID: run.SessionID, RunID: run.RunID, Type: EventRunCreated,
-		Data: RunCreatedData{Model: model}, CreatedAt: run.CreatedAt,
+		Data: RunCreatedData{Model: model, ExchangeID: run.ExchangeID}, CreatedAt: run.CreatedAt,
 	}); err != nil {
 		_ = s.store.deleteRun(context.Background(), run.SessionID, run.RunID)
 		return nil, err
@@ -113,7 +119,12 @@ func (s *service) CreateRun(ctx context.Context, req CreateRunRequest) (*RunInfo
 	s.registerRunCancel(run.RunID, cancel)
 	req.Messages = snapshotMessages
 	req.RunOptions = slices.Clone(req.RunOptions)
-	go s.executeRun(runCtx, cancel, cloneRunInfo(run), req)
+	events := make([]UIEvent, len(req.InitialEvents))
+	for i, e := range req.InitialEvents {
+		events[i] = cloneAnyMap(e)
+	}
+	req.InitialEvents = events
+	go s.executeRun(runCtx, cancel, cloneRunInfo(run), req, nil)
 
 	return cloneRunInfo(run), nil
 }
@@ -228,15 +239,32 @@ func (s *service) SubscribeEvents(ctx context.Context, req SubscribeRequest) (Ev
 	return stream, nil
 }
 
-func (s *service) executeRun(ctx context.Context, cancel context.CancelFunc, run *RunInfo, req CreateRunRequest) {
+func (s *service) executeRun(ctx context.Context, cancel context.CancelFunc, run *RunInfo, req CreateRunRequest, continuation *continuation) {
 	defer cancel()
-	defer s.unregisterRunCancel(run.RunID)
+	unregister := sync.OnceFunc(func() { s.unregisterRunCancel(run.RunID) })
+	defer unregister()
 
 	sessionID, runID := run.SessionID, run.RunID
 	persistCtx := detachContext(ctx)
 
 	state := newRunEventBuilder(s, sessionID, runID)
-	err := s.startWorker(ctx, persistCtx, run, req, state, cancel)
+	if continuation != nil {
+		state.outputMessages = continuation.Output
+		state.uiEvents = continuation.UIEvents
+		state.usage = continuation.Usage
+		state.stepIndex = continuation.Step
+		state.resetIDs()
+	}
+	err := s.startWorker(ctx, persistCtx, run, req, state, cancel, continuation)
+	var waiting *pendingInterrupt
+	if errors.As(err, &waiting) {
+		// Release local ownership before a different request can claim the pause.
+		unregister()
+		err = s.pause(persistCtx, run, req, state, waiting.info)
+		if err == nil {
+			return
+		}
+	}
 	if errors.Is(err, errSessionDeleted) || s.isRunDeleted(runID) {
 		return
 	}
@@ -297,17 +325,19 @@ func (s *service) executeRun(ctx context.Context, cancel context.CancelFunc, run
 }
 
 // Keep startup errors on the same terminal path as execution errors.
-func (s *service) startWorker(ctx, persistCtx context.Context, run *RunInfo, req CreateRunRequest, state *runEventBuilder, cancel context.CancelFunc) (err error) {
+func (s *service) startWorker(ctx, persistCtx context.Context, run *RunInfo, req CreateRunRequest, state *runEventBuilder, cancel context.CancelFunc, continuation *continuation) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("agent panic: %v", p)
 		}
 	}()
-	if err = s.store.setRunStatus(persistCtx, run.SessionID, run.RunID, RunStatusRunning, ""); err != nil {
-		return err
-	}
-	if _, err = s.appendEvent(persistCtx, run.SessionID, run.RunID, EventRunStarted, nil); err != nil {
-		return err
+	if continuation == nil {
+		if err = s.store.setRunStatus(persistCtx, run.SessionID, run.RunID, RunStatusRunning, ""); err != nil {
+			return err
+		}
+		if _, err = s.appendEvent(persistCtx, run.SessionID, run.RunID, EventRunStarted, nil); err != nil {
+			return err
+		}
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -315,7 +345,14 @@ func (s *service) startWorker(ctx, persistCtx context.Context, run *RunInfo, req
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	defer stopWatch()
 	go s.watchRunLifecycle(watchCtx, run.SessionID, run.RunID, cancel)
-	if req.OnStarted != nil {
+	if continuation == nil {
+		for _, e := range req.InitialEvents {
+			if err := state.writeUIEvent(ctx, e); err != nil {
+				return err
+			}
+		}
+	}
+	if continuation == nil && req.OnStarted != nil {
 		started := cloneRunInfo(run)
 		started.Status, started.UpdatedAt = RunStatusRunning, time.Now()
 		if err := req.OnStarted(ctx, started, cloneMessages(req.Messages)); err != nil {
@@ -325,7 +362,10 @@ func (s *service) startWorker(ctx, persistCtx context.Context, run *RunInfo, req
 			return err
 		}
 	}
-	err = s.runAgent(ctx, state, req)
+	if continuation != nil && continuation.cancelled {
+		return context.Canceled
+	}
+	err = s.runAgent(ctx, state, req, continuation)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -336,10 +376,10 @@ func newRunResult(run *RunInfo, input []*schema.Message, state *runEventBuilder)
 	var output []*schema.Message
 	var usage *schema.TokenUsage
 	var finishReason string
-	var uiChunks []UIChunkData
+	var uiEvents []UIRecord
 	var modelResponseID string
 	if state != nil {
-		uiChunks = state.uiChunks
+		uiEvents = state.uiEvents
 		modelResponseID = state.modelResponseID
 		output = state.outputMessages
 		usage = state.usage
@@ -353,7 +393,7 @@ func newRunResult(run *RunInfo, input []*schema.Message, state *runEventBuilder)
 		Usage:           cloneTokenUsage(usage),
 		FinishReason:    finishReason,
 		ModelResponseID: modelResponseID,
-		UIChunks:        uiChunks,
+		UIEvents:        uiEvents,
 	}
 }
 

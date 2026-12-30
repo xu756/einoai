@@ -1,44 +1,33 @@
-# 从旧版迁移
+# 迁移到 AG-UI
 
-## 路由替换
+这个分支包含破坏性接口变更。前端统一使用 AG-UI，后端统一使用 Eino ADK。原来的 AI SDK、Chat Completions、Responses 对外适配包、请求模型和路由已移除。模型提供商的 SDK 不再作为根模块的直接依赖。
 
-原来的 `/api/usechat` 和 `/api/v1` 各维护一组 sessions 路由，现已合并。页面只需记住会话 ID 和使用的协议。以下 `{旧前缀}` 表示这两个旧前缀之一。
+## 应用代码如何迁移
 
-| 原调用 | 新调用 |
+| 旧用法 | 新用法 |
 | --- | --- |
-| `POST /api/usechat/completions` | 路径不变，支持 UI 的 `id` 作为会话 ID |
-| `POST /api/chat/completions` | `POST /api/v1/chat/completions` |
-| `POST /api/v1/chat/completions` | 路径不变。需要 SSE 时传 `"stream":true` |
-| `POST {旧前缀}/sessions/{s}` | 直接向协议入口 POST 标准请求体，传 `X-Session-ID: {s}` |
-| `GET / DELETE {旧前缀}/sessions/{s}` | `GET / DELETE /api/sessions/{s}` |
-| `GET {旧前缀}/sessions/{s}/runs/{r}` | `GET /api/sessions/{s}` 查询活动或最近一轮 |
-| `POST {旧前缀}/sessions/{s}/runs/{r}` 订阅 | 向原协议地址发送空 POST，传 `X-Session-ID: {s}` |
-| `POST {旧前缀}/sessions/{s}/runs/{r}/cancel` | 向原协议地址发送 DELETE，传 `X-Session-ID: {s}` |
+| 各协议的生成入口 | `POST /api/agent`，提交 `RunAgentInput`，用 `@ag-ui/client` 或 SSE 消费事件 |
+| 刷新后恢复流或查询最终 JSON | 同一个入口发送空 POST，携带 `X-Session-ID`，统一收到 AG-UI SSE |
+| 按提供商协议选后端模式 | 传 `httpapi.Config.Agent` 或 `AgenticAgent`，由业务构建模型和工具 |
+| 进程内等待审批，持有内存检查点 | 使用 Eino 中断，等待时释放执行协程，Redis 保存检查点和可恢复状态 |
+| 用私有请求体提交审批 | 原 `threadId`、新 `runId` 和 `resume[]`，用事件里返回的中断 ID |
+| `UIMessageChunk`、`RunResult.UIChunks` | `einoai.UIEvent`、`RunResult.UIEvents`，显式发布可见状态和卡片 |
+| 停止或删除后自行清理 | `DELETE /api/agent` 或 `DELETE /api/sessions/{session}`，Redis 清理成功后调用业务回调 |
 
-新入口 `POST /api/v1/responses` 使用 `input`。`POST /api/sessions/{s}` 专用于提交 ADK 中断答案。详情见 [HTTP 文档](docs/api.md)。
+原有的 OpenAI 客户端和 useChat 传输层需要切换到 AG-UI。Gin 示例中的 `OPENAI_PROTOCOL` 仅配置 Eino 下游模型。完整用法见 [README](README.md) 和 [API 文档](docs/api.md)。
 
-## 统一使用 Eino
+## 检查点和并发
 
-- 升级本 PR 的中间版本时，删除 `OPENAI_MODE` 和 `cfg.UseOpenAI(...)` 等直接转发配置。三个入口共用一个 `Agent` 或 `AgenticAgent`。示例只需在 `OPENAI_PROTOCOL` 指定 Eino 采用的上游接口。
-- 原先直接转发的运行记录无法重建 Eino 事件。升级前请让旧任务执行完毕并切换到新记录。新建的会话使用相同的业务钩子保存结果，回退到数据库时保存 `Run`、`Output`、`Usage`、`FinishReason`、`UIChunks` 和 `ModelResponseID`。旧版的转发帧字段已删除。
-- SDK 普通调用保持原来的三个生成路径。AI SDK 默认 GET 重连仅返回活动流，空 POST 也能读取已完成的一轮。应用负责验证调用者、模型、工具以及上游存储 ID 的归属。
-- 标准协议中的提供商特有能力受 Eino 模型限制。多个候选、后台任务、托管工具等请求会明确报错，不会切换到绕过 Agent 的执行路径。
+- 新任务获得会话占用权。各段使用同一个内部任务 ID 作为 Eino 检查点 ID。当前 AG-UI `runId` 另存为 `ExchangeID`。
+- Eino 把检查点写入所属任务的 Redis Hash。库将累计消息、用量、UI 事件和执行进度保存为配套快照。Redis Lua 脚本同时发布中断事件、切换运行状态并应用等待期限。
+- 恢复请求重新绑定 Agent 和回调，校验中断、任务状态和检查点，原子取得恢复权。获得执行权的实例调用 `ResumeWithParams`。回放路径只读取已存事件或已完成结果。
+- 完成、取消、失败会清理检查点及配套快照。停止删除当前任务，删除会话移除该会话所有运行。Redis 过期后无法从已完成结果反推出待处理的检查点。
+- 等待人工输入和执行时长分别计时。Redis 是等待恢复所需的存储，部署时要按业务要求配置持久化、内存淘汰策略和访问控制。检查点可能包含对话、工具信息和私有状态。
 
-## 影响已有项目的变化
+## 上线前检查
 
-- [Gin 示例](cmd/server/README.md) 已拆成独立 Go 模块。原来放在仓库根目录的示例配置请移到 `cmd/server/.env`。从根目录使用 `go -C cmd/server run .` 启动，使用 `go -C cmd/server test ./...` 测试。现有 Gin 项目可复用 [mountEino](cmd/server/router.go) 挂载到业务路由分组。确认工具按需开启。
-- 协议入口成功时只返回对应的协议数据。会话和运行 ID 通过 `X-Session-ID`、`X-Run-ID` 响应头提供。流开始前的错误改用 HTTP JSON。HTTP SSE 新增从 0 开始的 `id:` 行。直接使用协议 writer 时仍然不输出该行。
-- 开始运行时持久化协议名、模型和输出选项。升级前的 run 没有这些设置，仍可按 ID 查询和通过 Go 原始事件接口读取。建议先排空旧 run 再切换路由，避免混用不同版本的帧序。
-- 不再解析 `<think>…</think>`。正文原样到达客户端和业务回调，包含在标签里的文本也可见。原生结构化推理仍走独立事件。两个 OpenAI 入口输出可见文本及客户端待执行的函数调用。
-- `Service` 和 `RunLookupService` 方法集保持不变。`NewService` 的静态返回类型扩展为 `ResumableService`。自行实现的 `ResumableService` 需提供 `ResumeRun`、`LatestRun` 和 `StopRun`。若将构造函数作为函数值保存，需同步更新签名。新增 `interrupted` 状态属于非终态。
-- `CreateRunRequest` 支持 `AgenticAgent` 和 `RunOptions`。原有 `Agent` 可继续使用。结构体字面量请按字段名初始化。
-- 输入历史仍由应用维护。每一步在读取完模型消息后结算 usage，包含可能晚于结束原因到达的用量分片。
-
-## 业务接入检查
-
-- 删除原先依赖运行地址和查询参数的重连逻辑。空 POST 恢复，带正文且上一轮已结束时会发起下一轮。使用相同的协议路径，恢复时可用 `Accept` 指定 SSE 或 JSON。
-- 同步 Chat 和 Responses 遇到人工确认时返回 409 和 `error.code = "run_interrupted"`。向会话管理地址 GET 查询中断，再 POST 答案，最后从原协议地址空 POST 读取结果。
-- 在 `OnStarted` 中保存用户提问，在 `OnCompleted` 中保存完成结果。使用 `LoadLatest` 接入数据库回退。HTTP 停止会移除活动轮，`AfterStop` 只清理对应记录。删除会话会调用 `AfterDelete`。
-- `Config.Model` 会实际传入模型。检查允许使用的模型和[支持的 Chat 参数](openai/README.md)。HTTP 层会检查角色、采样值和已知的能力限制。内联大文件可能需要调高 `Config.MaxBodyBytes`。
-- 多租户项目可配置 `Config.Authorize`。HTTP 查询仅返回协议相关 metadata，内部错误详情留给 Go 调用方。需要业务字段时使用 `GetRunByID` 或终态回调。
-- `CancelRun` 在目标不存在时返回 `ErrRunNotFound`。重复取消仍在保留期内的终态 run 继续成功。模型主动报告取消或失败时，`OnCompleted` 不再执行。
+1. 新版本使用 `agui:sessions:` 键前缀。让旧服务处理完仍在执行或等待人工输入的任务，再切换对应会话。旧版事件和检查点不会自动转换。旧数据库结果需按新结构转换后才能交给 `LoadLatest`。
+2. 各实例使用兼容的 Agent 类型、名称、编排和工具定义。检查点中使用的自定义类型需在各实例启动时按 Eino 要求调用 `schema.RegisterName[T]`。库会校验 Agent 类型类别和名称，业务仍需保证版本兼容。
+3. `Configure` 在发起和恢复时都会执行。模型、运行选项和 Go 回调需重新绑定。业务状态使用数据库、元数据或 Eino 中断状态保存。保留应用侧幂等约束，特别是涉及扣款、写入和发送通知的工具。
+4. 在前端区分重连与人工恢复。重连只发送空请求体。人工恢复明确提交答复。仅关闭连接会保留后台执行，用户主动停止才调用 DELETE。
+5. 反向代理应允许流式刷新和足够长的读取超时。跨域前端需放行所用的 HTTP 方法和自定义请求头，按需暴露 `X-Session-ID` 与 `X-Run-ID`。同一任务的各实例使用一致的事件可见性配置，确保续读游标一致。

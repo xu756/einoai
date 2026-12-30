@@ -14,7 +14,9 @@ import (
 const (
 	// DefaultRedisTTL is the default expiration for Redis-backed run and event keys.
 	DefaultRedisTTL = time.Hour
-	// DefaultRunTimeout limits one asynchronous agent run.
+	// DefaultInterruptTTL is independent of model execution and replay retention.
+	DefaultInterruptTTL = 24 * time.Hour
+	// DefaultRunTimeout limits one active execution segment.
 	DefaultRunTimeout = 10 * time.Minute
 )
 
@@ -41,13 +43,17 @@ const (
 // CreateRunRequest starts an agent run for a session.
 type CreateRunRequest struct {
 	SessionID string
-	Messages  []*schema.Message
-	Agent     adk.Agent
+	// ExchangeID is the public AG-UI runId. Each resume supplies a fresh one.
+	ExchangeID string
+	Messages   []*schema.Message
+	Agent      adk.Agent
 	// AgenticAgent accepts Eino’s typed agent instead of Agent.
 	AgenticAgent adk.TypedAgent[*schema.AgenticMessage]
 
-	RunOptions []adk.AgentRunOption
-	Metadata   map[string]any
+	// InitialEvents are public snapshots captured before the agent runs.
+	InitialEvents []UIEvent
+	RunOptions    []adk.AgentRunOption
+	Metadata      map[string]any
 	// OnStarted runs once for the worker that acquired this session, before
 	// invoking the agent. An error fails the turn without calling the model.
 	OnStarted    func(context.Context, *RunInfo, []*schema.Message) error
@@ -65,8 +71,8 @@ type RunResult struct {
 	FinishReason string
 	// ModelResponseID preserves the ID reported by an Eino Responses model.
 	ModelResponseID string `json:",omitempty"`
-	// UIChunks retains supplemental UI parts when replaying ADK output.
-	UIChunks []UIChunkData `json:",omitempty"`
+	// UIEvents retains supplemental UI parts when replaying ADK output.
+	UIEvents []UIRecord `json:",omitempty"`
 }
 
 // OnRunCompleted receives a successfully completed run and its complete messages.
@@ -87,14 +93,15 @@ type SubscribeRequest struct {
 
 // RunInfo is stable metadata for a run.
 type RunInfo struct {
-	SessionID string         `json:"session_id"`
-	RunID     string         `json:"run_id"`
-	Status    RunStatus      `json:"status"`
-	CreatedAt time.Time      `json:"created_at"`
-	UpdatedAt time.Time      `json:"updated_at"`
-	Error     string         `json:"error,omitempty"`
-	Interrupt *Interrupt     `json:"interrupt,omitempty"`
-	Metadata  map[string]any `json:"metadata,omitempty"`
+	SessionID  string         `json:"session_id"`
+	RunID      string         `json:"run_id"`
+	ExchangeID string         `json:"exchange_id"`
+	Status     RunStatus      `json:"status"`
+	CreatedAt  time.Time      `json:"created_at"`
+	UpdatedAt  time.Time      `json:"updated_at"`
+	Error      string         `json:"error,omitempty"`
+	Interrupt  *Interrupt     `json:"interrupt,omitempty"`
+	Metadata   map[string]any `json:"metadata,omitempty"`
 }
 
 // Service is the core run orchestration API. It has no HTTP or Gin dependency.
@@ -115,6 +122,7 @@ type RunLookupService interface {
 
 type serviceOptions struct {
 	redisTTL            time.Duration
+	interruptTTL        time.Duration
 	runTimeout          time.Duration
 	completionErrorHook CompletionErrorHandler
 }
@@ -131,7 +139,13 @@ func WithRedisTTL(ttl time.Duration) ServiceOption {
 	}
 }
 
-// WithRunTimeout configures the maximum lifetime of an asynchronous run.
+// WithInterruptTTL bounds a pending human decision, including its checkpoint,
+// events and session reservation. Non-positive values disable expiration.
+func WithInterruptTTL(ttl time.Duration) ServiceOption {
+	return func(opts *serviceOptions) { opts.interruptTTL = ttl }
+}
+
+// WithRunTimeout limits each execution, excluding the wait for human input.
 //
 // A timeout <= 0 disables the service-level deadline. The request context is
 // detached from cancellation, while its values are preserved for the run.
@@ -150,8 +164,9 @@ func WithCompletionErrorHandler(handler CompletionErrorHandler) ServiceOption {
 
 func defaultServiceOptions() serviceOptions {
 	return serviceOptions{
-		redisTTL:   DefaultRedisTTL,
-		runTimeout: DefaultRunTimeout,
+		redisTTL:     DefaultRedisTTL,
+		interruptTTL: DefaultInterruptTTL,
+		runTimeout:   DefaultRunTimeout,
 		completionErrorHook: func(_ context.Context, sessionID, runID string, err error) {
 			log.Printf("einoai completion hook failed session=%s run=%s: %v", sessionID, runID, err)
 		},

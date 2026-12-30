@@ -5,6 +5,7 @@ import (
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
+	"github.com/xu756/einoai/agui"
 )
 
 type confirmation struct {
@@ -17,7 +18,7 @@ func confirmationTool() (tool.BaseTool, error) {
 	return utils.InferTool("confirm", "Ask the user for a yes/no decision", func(ctx context.Context, input *confirmation) (bool, error) {
 		target, ok, approved := tool.GetResumeContext[bool](ctx)
 		if !target || !ok {
-			return false, tool.Interrupt(ctx, input.Question)
+			return false, tool.Interrupt(ctx, agui.Prompt{Reason: "approval", Message: input.Question, ResponseSchema: map[string]any{"type": "boolean"}})
 		}
 		return approved, nil
 	})

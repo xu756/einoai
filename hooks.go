@@ -36,7 +36,7 @@ func (s *service) invokeRunHooks(ctx context.Context, onCompleted OnRunCompleted
 				Run: cloneRunInfo(result.Run), Input: cloneMessages(result.Input),
 				Output: cloneMessages(result.Output), Messages: cloneMessages(result.Messages),
 				ModelResponseID: result.ModelResponseID,
-				UIChunks:        append([]UIChunkData(nil), result.UIChunks...),
+				UIEvents:        append([]UIRecord(nil), result.UIEvents...),
 
 				Usage: cloneTokenUsage(result.Usage), FinishReason: result.FinishReason,
 			}
