@@ -36,19 +36,19 @@ func TestMountUnderExistingGinGroup(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		method, path, sid string
-		want              int
+		method, path string
+		want         int
 	}{
-		{"GET", "/v1/models", "", 200},
-		{"POST", "/agent", "mine", 404},
-		{"POST", "/agent", "other", 403},
-		{"DELETE", "/agent", "other", 403},
-		{"DELETE", "/sessions/other", "", 403},
+		{"GET", "/v1/models", 200},
+		{"GET", "/agent/threads", 200},
+		{"GET", "/agent/threads/mine", 404},
+		{"GET", "/agent/threads/other", 403},
+		{"POST", "/agent/threads/other/cancel", 403},
+		{"DELETE", "/agent/threads/other", 403},
+		{"POST", "/agent", 404},
+		{"DELETE", "/sessions/other", 404},
 	} {
 		req := httptest.NewRequest(tc.method, "/app/ai"+tc.path, nil)
-		if tc.sid != "" {
-			req.Header.Set("X-Session-ID", tc.sid)
-		}
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
 		if w.Code != tc.want {

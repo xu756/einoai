@@ -7,6 +7,7 @@ require (
 	github.com/alicebob/miniredis/v2 v2.38.0
 	github.com/cloudwego/eino v0.9.24
 	github.com/eino-contrib/jsonschema v1.0.3
+	github.com/evanphx/json-patch/v5 v5.9.11
 	github.com/redis/go-redis/v9 v9.20.0
 )
 

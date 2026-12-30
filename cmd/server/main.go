@@ -19,6 +19,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
 	"github.com/xu756/einoai"
+	"github.com/xu756/einoai/agui"
 	"github.com/xu756/einoai/httpapi"
 )
 
@@ -44,6 +45,12 @@ func main() {
 		einoai.WithInterruptTTL(envDuration("INTERRUPT_TTL", einoai.DefaultInterruptTTL)),
 		einoai.WithRunTimeout(envDuration("RUN_TIMEOUT", einoai.DefaultRunTimeout)),
 	)
+	history, err := openHistory(envOr("SQLITE_PATH", "threads.db"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer history.Close()
+	cfg = withHistory(svc, history, cfg)
 	server := &http.Server{
 		Addr:              envOr("HTTP_ADDR", "127.0.0.1:8080"),
 		Handler:           newRouter(svc, cfg),
@@ -57,13 +64,21 @@ func serverConfig(ctx context.Context) (httpapi.Config, error) {
 	var cfg httpapi.Config
 	modelName := os.Getenv("MODEL_NAME")
 	key, base := os.Getenv("OPENAI_API_KEY"), os.Getenv("OPENAI_BASE_URL")
-	var tools adk.ToolsConfig
-	if os.Getenv("ENABLE_CONFIRM_TOOL") == "true" {
+	weather, err := weatherTool()
+	if err != nil {
+		return cfg, err
+	}
+	tools := adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: []tool.BaseTool{weather}}}
+	confirmEnabled := envOr("ENABLE_CONFIRM_TOOL", "true") == "true"
+	cfg.Visibility = agui.Visibility{Tool: func(name string) bool {
+		return name == "get_weather" || (confirmEnabled && name == "confirm_action")
+	}}
+	if confirmEnabled {
 		confirm, err := confirmationTool()
 		if err != nil {
 			return cfg, err
 		}
-		tools.ToolsNodeConfig = compose.ToolsNodeConfig{Tools: []tool.BaseTool{confirm}}
+		tools.ToolsNodeConfig.Tools = append(tools.ToolsNodeConfig.Tools, confirm)
 	}
 	switch protocol := envOr("OPENAI_PROTOCOL", "chat"); protocol {
 	case "chat":

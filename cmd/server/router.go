@@ -27,7 +27,9 @@ func mountEino(api *gin.RouterGroup, svc einoai.ResumableService, cfg httpapi.Co
 	handle := gin.WrapH(httpapi.New(svc, cfg))
 
 	// Register only the Eino routes so other business endpoints can coexist.
-	api.POST("/agent", handle)
-	api.DELETE("/agent", handle)
-	api.DELETE("/sessions/:session", handle)
+	api.POST("/agent/run", handle)
+	api.GET("/agent/threads", handle)
+	api.GET("/agent/threads/:threadId", handle)
+	api.POST("/agent/threads/:threadId/cancel", handle)
+	api.DELETE("/agent/threads/:threadId", handle)
 }

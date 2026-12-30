@@ -26,20 +26,24 @@ type Config struct {
 	AgenticAgent adk.TypedAgent[*schema.AgenticMessage]
 	// MaxBodyBytes limits each create or resume request. Zero defaults to 16 MiB.
 	MaxBodyBytes int64
-	// Authorize checks the resolved session on every operation. A non-nil
+	// Authorize checks the resolved thread on every operation. A non-nil
 	// error denies access with HTTP 403. Authenticate the caller in middleware.
 	Authorize func(*http.Request, string) error
 	// Configure binds the agent and hooks on both create and resume. On resume
 	// the checkpoint is authoritative for the original input and task metadata.
 	// Use OnStarted for non-repeatable work. Validation errors are public.
 	Configure func(*http.Request, *agui.RunAgentInput, *einoai.CreateRunRequest) error
+	// LoadThread and ListThreads read application-owned public history. ListThreads
+	// must scope its query to the authenticated principal in ctx.
+	LoadThread  func(ctx context.Context, threadID string) (*agui.Thread, error)
+	ListThreads func(ctx context.Context, search string) ([]agui.ThreadSummary, error)
 	// LoadLatest returns the latest completed RunResult saved by the application.
 	// Called only for recovery on a Redis miss. Return (nil,nil) for no result.
-	LoadLatest func(ctx context.Context, sessionID string) (*einoai.RunResult, error)
+	LoadLatest func(ctx context.Context, threadID string) (*einoai.RunResult, error)
 	// AfterStop cleans up just the stopped turn. AfterDelete cleans up the
-	// session. Both run synchronously after Redis removal and should be idempotent.
-	AfterStop   func(ctx context.Context, sessionID, runID string) error
-	AfterDelete func(ctx context.Context, sessionID string) error
+	// thread. Both run synchronously after Redis removal and should be idempotent.
+	AfterStop   func(ctx context.Context, threadID, runID string) error
+	AfterDelete func(ctx context.Context, threadID string) error
 }
 
 type handler struct {
@@ -54,9 +58,12 @@ func New(svc einoai.ResumableService, cfg Config) http.Handler {
 	}
 	h := handler{svc: svc, config: cfg}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST "+cfg.Prefix+"/agent", h.agent)
-	mux.HandleFunc("DELETE "+cfg.Prefix+"/agent", h.stop)
-	mux.HandleFunc("DELETE "+cfg.Prefix+"/sessions/{session}", h.session(h.delete))
+	base := cfg.Prefix + "/agent"
+	mux.HandleFunc("POST "+base+"/run", h.stream)
+	mux.HandleFunc("GET "+base+"/threads", h.listThreads)
+	mux.HandleFunc("GET "+base+"/threads/{threadId}", h.thread(h.getThread))
+	mux.HandleFunc("POST "+base+"/threads/{threadId}/cancel", h.thread(h.cancelRun))
+	mux.HandleFunc("DELETE "+base+"/threads/{threadId}", h.thread(h.clearThread))
 	return http.MaxBytesHandler(mux, cfg.MaxBodyBytes)
 }
 
@@ -84,7 +91,7 @@ func failure(w http.ResponseWriter, err error) {
 	case errors.Is(err, einoai.ErrRunNotFound):
 		writeError(w, http.StatusNotFound, einoai.ErrRunNotFound)
 	case errors.Is(err, einoai.ErrRunActive):
-		writeError(w, http.StatusConflict, einoai.ErrRunActive)
+		writeError(w, http.StatusConflict, errors.New("thread already has an active run"))
 	case errors.Is(err, einoai.ErrCheckpoint), errors.Is(err, einoai.ErrNotInterrupted):
 		writeError(w, http.StatusConflict, err)
 	case errors.Is(err, einoai.ErrInvalidTarget):
@@ -105,16 +112,10 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-// Only an empty POST reattaches without an AG-UI run input. A resume always
-// identifies a fresh public run on the same authenticated thread.
-func (h handler) agent(w http.ResponseWriter, r *http.Request) {
-	if len(r.URL.Query()) != 0 {
-		invalid(w, errors.New("use an AG-UI request or an empty POST"))
-		return
-	}
-	after, err := cursor(r)
-	if err != nil {
-		invalid(w, err)
+// Only RunAgentInput opens an execution. GET never starts or resumes an agent.
+func (h handler) stream(w http.ResponseWriter, r *http.Request) {
+	if len(r.URL.Query()) != 0 || r.Header.Get("Last-Event-ID") != "" || r.Header.Get("X-Run-ID") != "" {
+		invalid(w, errors.New("use POST with RunAgentInput or GET a thread to reconnect"))
 		return
 	}
 	body, err := io.ReadAll(r.Body)
@@ -122,32 +123,17 @@ func (h handler) agent(w http.ResponseWriter, r *http.Request) {
 		invalid(w, err)
 		return
 	}
-	sid := r.Header.Get("X-Session-ID")
-	if len(bytes.TrimSpace(body)) == 0 {
-		if h.authorize(w, r, sid) {
-			h.recoverTurn(w, r, sid, after)
-		}
-		return
-	}
-	if after >= 0 || r.Header.Get("X-Run-ID") != "" {
-		invalid(w, errors.New("use an empty POST to recover a run"))
-		return
-	}
 	in, err := agui.Decode(bytes.NewReader(body))
 	if err != nil {
 		invalid(w, err)
 		return
 	}
-	if sid != "" && sid != in.ThreadID {
-		invalid(w, errors.New("threadId conflicts with X-Session-ID"))
-		return
-	}
-	sid = in.ThreadID
-	if !h.authorize(w, r, sid) {
+	threadID := in.ThreadID
+	if !h.authorize(w, r, threadID) {
 		return
 	}
 	ctx := r.Context()
-	current, err := h.svc.LatestRun(ctx, sid)
+	current, err := h.svc.LatestRun(ctx, threadID)
 	if err != nil {
 		failure(w, err)
 		return
@@ -159,7 +145,7 @@ func (h handler) agent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, errors.New("use a new runId to resume"))
 			return
 		}
-		h.attach(w, r, current, -1, false, nil)
+		h.attach(w, r, current, -1, false)
 		return
 	}
 	var answer einoai.ResumeRequest
@@ -183,7 +169,7 @@ func (h handler) agent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := einoai.CreateRunRequest{
-		SessionID: sid, ExchangeID: in.RunID, Agent: h.config.Agent, AgenticAgent: h.config.AgenticAgent,
+		SessionID: threadID, ExchangeID: in.RunID, Agent: h.config.Agent, AgenticAgent: h.config.AgenticAgent,
 		Metadata: map[string]any{},
 	}
 	if resuming {
@@ -209,7 +195,7 @@ func (h handler) agent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.SessionID != sid || req.ExchangeID != in.RunID {
+	if req.SessionID != threadID || req.ExchangeID != in.RunID {
 		invalid(w, errors.New("cannot change threadId or runId"))
 		return
 	}
@@ -220,8 +206,8 @@ func (h handler) agent(w http.ResponseWriter, r *http.Request) {
 	var run *einoai.RunInfo
 	if resuming {
 		answer.Execution = req
-		if err = h.svc.ResumeRun(ctx, sid, current.RunID, answer); err == nil {
-			run, err = h.svc.GetRunByID(ctx, sid, current.RunID)
+		if err = h.svc.ResumeRun(ctx, threadID, current.RunID, answer); err == nil {
+			run, err = h.svc.GetRunByID(ctx, threadID, current.RunID)
 		}
 	} else {
 		if len(req.Messages) == 0 {
@@ -243,7 +229,7 @@ func (h handler) agent(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(err, einoai.ErrRunActive) || errors.Is(err, einoai.ErrNotInterrupted) {
 		// Concurrent retries can subscribe to the exact winning exchange only.
-		latest, readErr := h.svc.LatestRun(ctx, sid)
+		latest, readErr := h.svc.LatestRun(ctx, threadID)
 		if readErr == nil && latest != nil && latest.ExchangeID == in.RunID {
 			run, err = latest, nil
 		}
@@ -256,5 +242,5 @@ func (h handler) agent(w http.ResponseWriter, r *http.Request) {
 		failure(w, einoai.ErrRunActive)
 		return
 	}
-	h.attach(w, r, run, -1, false, nil)
+	h.attach(w, r, run, -1, false)
 }

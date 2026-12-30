@@ -40,11 +40,11 @@ func TestConfirmationToolRoundTrip(t *testing.T) {
 				body, _ := io.ReadAll(r.Body)
 				w.Header().Set("Content-Type", "text/event-stream")
 				if calls.Add(1) == 1 {
-					if !strings.Contains(string(body), "confirm") {
+					if !strings.Contains(string(body), "confirm_action") {
 						t.Errorf("tool not bound %s", body)
 					}
 					if protocol == "chat" {
-						fmt.Fprint(w, `data: {"id":"cc","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"confirm","arguments":"{\"question\":\"Continue?\"}"}}]}}]}
+						fmt.Fprint(w, `data: {"id":"cc","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"confirm_action","arguments":"{\"action\":\"Continue?\"}"}}]}}]}
 
 data: {"id":"cc","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
 
@@ -54,21 +54,21 @@ data: [DONE]
 					} else {
 						fmt.Fprint(w, `data: {"type":"response.created","response":{"id":"resp_tool","status":"in_progress","object":"response","output":[]}}
 
-data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"confirm","id":"fc_1","call_id":"call_1","arguments":"","status":"in_progress"}}
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"confirm_action","id":"fc_1","call_id":"call_1","arguments":"","status":"in_progress"}}
 
-data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"question\":\"Continue?\"}"}
+data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"action\":\"Continue?\"}"}
 
-data: {"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"question\":\"Continue?\"}"}
+data: {"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"action\":\"Continue?\"}"}
 
-data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"confirm","arguments":"{\"question\":\"Continue?\"}","status":"completed"}}
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"confirm_action","arguments":"{\"action\":\"Continue?\"}","status":"completed"}}
 
-data: {"type":"response.completed","response":{"id":"resp_tool","status":"completed","object":"response","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"confirm","arguments":"{\"question\":\"Continue?\"}","status":"completed"}]}}
+data: {"type":"response.completed","response":{"id":"resp_tool","status":"completed","object":"response","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"confirm_action","arguments":"{\"action\":\"Continue?\"}","status":"completed"}]}}
 
 `)
 					}
 					return
 				}
-				if !strings.Contains(string(body), "call_1") || !strings.Contains(string(body), `"true"`) {
+				if !strings.Contains(string(body), "call_1") || !strings.Contains(string(body), `approved\":true`) {
 					t.Errorf("missing tool reply: %s", body)
 				}
 				if protocol == "responses" {
@@ -91,6 +91,11 @@ data: [DONE]
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
 			cache := miniredis.RunT(t)
+			history, err := openHistory(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer history.Close()
 			connect := func() (http.Handler, *redis.Client) {
 				t.Helper()
 				cfg, err := serverConfig(ctx)
@@ -98,17 +103,21 @@ data: [DONE]
 					t.Fatal(err)
 				}
 				db := redis.NewClient(&redis.Options{Addr: cache.Addr()})
-				return newRouter(einoai.NewService(db, einoai.WithRunTimeout(5*time.Second)), cfg), db
+				svc := einoai.NewService(db, einoai.WithRunTimeout(5*time.Second))
+				return newRouter(svc, withHistory(svc, history, cfg)), db
 			}
 			router, db := connect()
 			post := func(body string) string {
 				t.Helper()
-				r := httptest.NewRequestWithContext(ctx, "POST", "/api/agent", strings.NewReader(body))
-				r.Header.Set("X-Session-ID", "s")
+				method, path := "POST", "/api/agent/run"
+				if body == "" {
+					method, path = "GET", "/api/agent/threads/s"
+				}
+				r := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
 				r.Header.Set("Content-Type", "application/json")
 				w := httptest.NewRecorder()
 				router.ServeHTTP(w, r)
-				if w.Code != 200 || !w.Flushed || w.Header().Get("X-Session-ID") != "s" || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") {
+				if w.Code != 200 || (body != "" && !w.Flushed) || w.Header().Get("X-Session-ID") != "" || (body != "" && !strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream")) {
 					t.Fatal(w.Code, w.Header(), w.Body)
 				}
 				return w.Body.String()
@@ -118,7 +127,7 @@ data: [DONE]
 			var last struct {
 				Outcome struct {
 					Type       string
-					Interrupts []struct{ ID, Message string }
+					Interrupts []struct{ ID, Message, ToolCallID string }
 				}
 			}
 			for _, line := range strings.Split(first, "\n") {
@@ -128,7 +137,7 @@ data: [DONE]
 					}
 				}
 			}
-			if last.Outcome.Type != "interrupt" || len(last.Outcome.Interrupts) != 1 || last.Outcome.Interrupts[0].Message != "Continue?" || strings.Contains(first, "call_1") {
+			if last.Outcome.Type != "interrupt" || len(last.Outcome.Interrupts) != 1 || last.Outcome.Interrupts[0].Message != "Continue?" || last.Outcome.Interrupts[0].ToolCallID != "call_1" || !strings.Contains(first, `"toolCallName":"confirm_action"`) {
 				t.Fatal(first)
 			}
 			// Recreate the Gin server, Redis client, Eino model, agent and tools.
@@ -145,7 +154,7 @@ data: [DONE]
 			if retry := post(answer); retry != out || calls.Load() != 2 {
 				t.Fatal(retry, calls.Load())
 			}
-			if replay := post(""); replay != first+out {
+			if replay := post(""); !strings.Contains(replay, `"status":"completed"`) || !strings.Contains(replay, `"role":"tool"`) || !strings.Contains(replay, `"content":"answer"`) {
 				t.Fatal("different history", replay)
 			}
 		})

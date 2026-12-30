@@ -228,7 +228,15 @@ func (in RunAgentInput) Snapshots() []einoai.UIEvent {
 	if len(in.Resume) != 0 {
 		return events
 	}
-	var visible []types.Message
+	if visible := in.PublicMessages(); len(visible) > 0 {
+		events = append(events, einoai.UIEvent{"type": "MESSAGES_SNAPSHOT", "messages": visible})
+	}
+	return events
+}
+
+// PublicMessages returns the same redacted history used for the initial snapshot.
+func (in RunAgentInput) PublicMessages() []types.Message {
+	visible := []types.Message{}
 	for _, msg := range in.Messages {
 		switch msg.Role {
 		case "user", "assistant", "tool", "activity":
@@ -242,8 +250,5 @@ func (in RunAgentInput) Snapshots() []einoai.UIEvent {
 			visible = append(visible, msg)
 		}
 	}
-	if len(visible) > 0 {
-		events = append(events, einoai.UIEvent{"type": "MESSAGES_SNAPSHOT", "messages": visible})
-	}
-	return events
+	return visible
 }

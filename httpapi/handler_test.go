@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -102,7 +101,10 @@ func send(h http.Handler, method, path, body string, headers ...string) *httptes
 	return w
 }
 func post(h http.Handler, body string) *httptest.ResponseRecorder {
-	return send(h, "POST", "/agent", body, "X-Session-ID", "demo")
+	if body == "" {
+		return send(h, "GET", "/agent/threads/demo", "")
+	}
+	return send(h, "POST", "/agent/run", body)
 }
 func interruptID(t *testing.T, w *httptest.ResponseRecorder) string {
 	t.Helper()
@@ -172,6 +174,18 @@ func TestInterruptsAcrossInstances(t *testing.T) {
 	if w := post(first, reply("three", id, "true")); w.Code != 409 {
 		t.Fatal(w.Code)
 	}
+	history := post(first, "").Body.String()
+	if strings.Count(history, "RUN_STARTED") != 1 || strings.Count(history, "RUN_FINISHED") != 1 || !strings.Contains(history, "MESSAGES_SNAPSHOT") || !strings.Contains(history, "received hello") || strings.Contains(history, "Continue?") {
+		t.Fatal(history)
+	}
+	frames := strings.SplitAfter(history, "\n\n")
+	for i := 0; i < len(frames)-1; i++ {
+		id, _, _ := strings.Cut(frames[i], "\n")
+		r := send(first, "GET", "/agent/threads/demo", "", "Last-Event-ID", strings.TrimPrefix(id, "id: "))
+		if r.Body.String() != strings.Join(frames[i+1:], "") {
+			t.Fatal("mismatched cursor", i, r.Body)
+		}
+	}
 	final := post(second, reply("three", id2, `"Ada"`))
 	if final.Code != 200 || !strings.Contains(final.Body.String(), "reply Ada") || strings.Contains(final.Body.String(), "reply false") {
 		t.Fatal(final.Body)
@@ -187,16 +201,9 @@ func TestInterruptsAcrossInstances(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("no completion")
 	}
-	history := post(first, "").Body.String()
-	if history != start.Body.String()+mid.Body.String()+final.Body.String() {
-		t.Fatal(history)
-	}
-	frames := strings.SplitAfter(history, "\n\n")
-	for i := 0; i < len(frames)-1; i++ {
-		r := send(first, "POST", "/agent", "", "X-Session-ID", "demo", "Last-Event-ID", strconv.Itoa(i))
-		if r.Body.String() != strings.Join(frames[i+1:], "") {
-			t.Fatal("mismatched cursor", i, r.Body)
-		}
+	detail := post(first, "")
+	if !strings.HasPrefix(detail.Header().Get("Content-Type"), "application/json") || !strings.Contains(detail.Body.String(), "reply Ada") || strings.Contains(detail.Body.String(), "Continue?") {
+		t.Fatal(detail.Body)
 	}
 }
 
@@ -247,11 +254,14 @@ func TestRefreshWhileStreaming(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
 	connect := func(server *httptest.Server, body string) (*http.Response, *bufio.Reader) {
-		req, err := http.NewRequestWithContext(ctx, "POST", server.URL+"/agent", strings.NewReader(body))
+		method, path := "POST", "/agent/run"
+		if body == "" {
+			method, path = "GET", "/agent/threads/demo"
+		}
+		req, err := http.NewRequestWithContext(ctx, method, server.URL+path, strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.Header.Set("X-Session-ID", "demo")
 		res, err := server.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -291,7 +301,7 @@ func TestJSClient(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "node", "../integration/sdk/roundtrip.mjs", server.URL+"/agent").CombinedOutput()
+	out, err := exec.CommandContext(ctx, "node", "../integration/sdk/roundtrip.mjs", server.URL+"/agent/run").CombinedOutput()
 	if err != nil || a.starts.Load() != 1 || a.resumes.Load() != 1 {
 		t.Fatalf("%s %v", out, err)
 	}

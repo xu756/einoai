@@ -1,73 +1,74 @@
-# 用 Gin 挂载 AG-UI
+# Gin + Eino + AG-UI 线程示例
 
-这个目录是独立的 Go 模块。`go.mod` 用 `replace github.com/xu756/einoai => ../..` 联调本地源码。根模块无需引入 Gin 或指定模型厂商。
+这个目录是独立的 Go 模块，`go.mod` 通过 `replace github.com/xu756/einoai => ../..` 引用本地库。示例只提供下列五个业务接口和 `GET /ping` 健康检查。
+
+| 前端回调 | HTTP 请求 | 行为 |
+| --- | --- | --- |
+| `stream` | `POST /api/agent/run` | 启动 Agent 或提交 `resume[]`，返回 AG-UI SSE |
+| `getThread` | `GET /api/agent/threads/:threadId` | 活动时返回 SSE，已结束返回 JSON |
+| `listThreads` | `GET /api/agent/threads?q=天气` | 返回 `AIThreadSummary[]`，可选关键词 |
+| `cancelRun` | `POST /api/agent/threads/:threadId/cancel` | 中止当前任务，保留已提交的消息 |
+| `clearThread` | `DELETE /api/agent/threads/:threadId` | 删除该线程的 Redis 数据和 SQLite 历史 |
+
+[前端组件与人工审批](../../docs/frontend.md) · [HTTP 契约](../../docs/api.md) · [可运行的集成测试](history_test.go)
 
 ## 启动
 
-从仓库根目录运行以下命令。
+需要 Go 1.25 及以上、可用的 C 编译器、开启 CGO、Redis 和支持工具调用的模型。从仓库根目录执行以下命令。
 
 ```sh
 cd cmd/server
 cp .env.example .env
-# 编辑 .env 后启动
+# 编辑 .env 填入模型地址、模型名称及密钥，检查 Redis 配置
 go run .
 ```
 
 | 配置 | 默认值或用途 |
 | --- | --- |
 | `HTTP_ADDR` | `127.0.0.1:8080` |
-| `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`MODEL_NAME` | 模型服务密钥、API 基址和模型名。在 `.env` 填写 |
-| `OPENAI_PROTOCOL` | `chat` 使用 Eino ChatModel，`responses` 使用 Eino Agentic Responses 模型 |
-| `ENABLE_CONFIRM_TOOL` | `false`，改为 `true` 注册演示审批的 `confirm` 工具 |
+| `SQLITE_PATH` | `threads.db`，相对当前工作目录，首次启动自动建表 |
+| `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`MODEL_NAME` | 上游模型密钥、API 基址和模型名 |
+| `OPENAI_PROTOCOL` | `chat` 或 `responses`，仅影响 Eino 模型适配器 |
+| `ENABLE_CONFIRM_TOOL` | `true`，启用 `confirm_action` 人工审批工具 |
 | `REDIS_ADDR`、`REDIS_PASSWORD`、`REDIS_DB` | 默认连接 `127.0.0.1:6379` 的 DB 1 |
-| `RUN_TIMEOUT` | `10m`，每段 Agent 的执行上限 |
-| `INTERRUPT_TTL` | `24h`，待审批状态及检查点保留时间 |
-| `REDIS_TTL` | `1h`，运行数据的常规保留时间 |
+| `RUN_TIMEOUT`、`INTERRUPT_TTL`、`REDIS_TTL` | 分别为 `10m`、`24h`、`1h` |
 
-`OPENAI_PROTOCOL` 只决定 [main.go](main.go) 如何构造 Eino Agent。前端始终调用 `/api/agent`。使用自建 Agent 的项目可直接传入 `httpapi.Config{Agent: myAgent}`，无需复制模型初始化代码。
-
-## 试一次审批
-
-打开 `ENABLE_CONFIRM_TOOL=true`，在另一个终端执行以下命令。
+## 联调
 
 ```sh
-curl http://127.0.0.1:8080/ping
-url=http://127.0.0.1:8080/api/agent
-curl -N "$url" -H 'Content-Type: application/json' \
-  -d '{"threadId":"approval-demo","runId":"r1","messages":[{"id":"q","role":"user","content":"请调用 confirm 工具询问我是否继续，收到确认后再回答。"}]}'
+base=http://127.0.0.1:8080/api/agent
+curl -N "$base/run" -H 'Content-Type: application/json' \
+  -d '{"threadId":"demo","runId":"r1","messages":[{"id":"u1","role":"user","content":"请用 get_weather 查询上海天气"}],"tools":[],"context":[],"state":{}}'
+curl -N "$base/threads/demo"
+curl -G "$base/threads" --data-urlencode 'q=天气'
+
+# 在独立线程中触发确认
+curl -N "$base/run" -H 'Content-Type: application/json' \
+  -d '{"threadId":"approval","runId":"a1","messages":[{"id":"q","role":"user","content":"请调用 confirm_action 询问是否批准演示发布"}],"tools":[],"context":[],"state":{}}'
+curl -N "$base/threads/approval"
 ```
 
-模型调用 `confirm` 时，[tool.go](tool.go) 中的工具会触发 Eino 中断。读取最后的 `RUN_FINISHED.outcome.interrupts[0].id`。此时可以重启服务，只需保持 Redis、模型配置和工具定义一致。
+[tool.go](tool.go) 里的 `get_weather` 返回模拟天气，前端的 `toolRenderers.get_weather` 可以直接使用。`confirm_action` 使用 Eino `tool.Interrupt`，通过 `tool.GetResumeContext[bool]` 收到 `true` 或 `false`，返回 `{"approved":true}` 或 `{"approved":false}`。演示没有真实发布操作。前端在 `RUN_FINISHED.outcome.interrupts` 中取出问题，以 `toolCallId` 匹配卡片，以 `id` 回答问题。请求示例见[人工恢复](../../docs/api.md#人工恢复)。
 
-```sh
-# 模拟刷新，恢复审批框
-curl -N -X POST "$url" -H 'X-Session-ID: approval-demo'
+是否发起工具调用取决于模型。可以执行 `go test -v ./...` 用本地模拟模型验证天气、审批、断线、取消和历史存取，无需模型密钥。
 
-# 将值换成刚才的中断 ID
-interrupt_id='替换为中断ID'
-curl -N "$url" -H 'Content-Type: application/json' \
-  -d '{"threadId":"approval-demo","runId":"r2","messages":[],"resume":[{"interruptId":"'"$interrupt_id"'","status":"resolved","payload":true}]}'
-```
+## 接入已有项目
 
-工具通过 `tool.GetResumeContext[bool]` 获取答复。`true` 表示同意，`false` 表示拒绝。示例只返回决定，不产生外部业务副作用。是否真的进入审批取决于模型是否发起工具调用。可用 `go test -run TestConfirmationToolRoundTrip -v .` 在本地确定性地验证中断和恢复。
-
-## 加到已有 Gin 项目
-
-[router.go](router.go) 的 `mountEino` 接收现有路由组、一个共享的 `ResumableService` 和业务配置。`gin.WrapH` 保留完整 URL 路径和响应刷新能力，其他业务接口可以继续使用同一个路由组。
+- [router.go](router.go) 通过 `gin.WrapH` 挂载到已有路由组，保持请求路径和 SSE 刷新行为。
+- [handler.go](handler.go) 绑定运行回调。`OnStarted` 保存当前输入，`OnTerminated` 将终态保存为可供 UI 读取的消息和状态，浏览器断线不会影响这项工作。重新加载会核对 Redis，修复尚未写回的终态。
+- [history.go](history.go) 用 GORM 自动创建 `threads` 和 `messages`。前者记录标题、预览、状态和当前任务，后者按线程及序号存储 AG-UI 消息。每轮使用完整快照替换，避免重复追加前端回传的历史。终态更新校验任务 ID，迟到的旧任务不会覆盖新任务或重建已删除的线程。
+- Redis 负责运行状态、SSE 和 Eino 检查点。长对话的历史由 SQLite 保存。中断后重启服务时应保留相同的 Redis、SQLite 文件、Agent 和工具配置。
 
 ```go
+history, err := openHistory("threads.db")
+if err != nil {
+    return err
+}
+defer history.Close()
 svc := einoai.NewService(db)
-group := router.Group("/api", authMiddleware)
-mountEino(group, svc, httpapi.Config{
-    Agent: agent,
-    Authorize: checkThreadOwner,
-    Configure: bindBusinessHooks,
-    LoadLatest: loadLatestCompleted,
-    AfterStop: removeStoppedTurn,
-    AfterDelete: removeConversation,
-})
+cfg := withHistory(svc, history, httpapi.Config{Agent: agent})
+mountEino(router.Group("/api"), svc, cfg)
+// 在 history.Close() 前保持服务运行
 ```
 
-示例中的认证和业务回调由主项目提供，签名见 [httpapi.Config](../../httpapi/handler.go)。在 Gin 中间件把已认证身份写入 `c.Request.Context()`，异步回调应使用已提取的值，避免持有会被复用的 `*gin.Context`。
-
-演示服务默认只监听本机，未接入业务鉴权和历史数据库。对外部署前配置认证、会话归属校验和 Redis 访问控制。更多示例见[接口文档](../../docs/api.md)。
+示例默认单用户、本机运行。生产项目应接入业务认证，按用户隔离线程和列表查询，在 `Authorize` 中核验归属，并在后端校验业务操作及审批权限。模型列表、上传、导出、分享和重命名均由宿主项目实现。

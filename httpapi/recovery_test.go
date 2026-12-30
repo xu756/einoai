@@ -24,31 +24,27 @@ func TestBoundariesAndLegacyRoutes(t *testing.T) {
 		}
 		return nil
 	}})
-	for _, path := range []string{"/usechat/completions", "/usechat/completions/demo/stream", "/v1/chat/completions", "/v1/responses", "/sessions/demo"} {
+	for _, path := range []string{"/usechat/completions", "/usechat/completions/demo/stream", "/v1/chat/completions", "/v1/responses", "/sessions/demo", "/agent"} {
 		for _, m := range []string{"GET", "POST", "DELETE"} {
-			if m == "DELETE" && path == "/sessions/demo" {
-				continue
-			}
 			if w := send(h, m, path, request); w.Code != 404 && w.Code != 405 {
 				t.Error("old route active", m, path, w.Code)
 			}
 		}
 	}
 	for _, tc := range []struct {
-		body, sid string
-		status    int
+		body   string
+		status int
 	}{
-		{"", "", 400}, {"", "demo", 404}, {"", "private", 403}, {request, "private", 400}, {request + "{}", "demo", 400},
-		{`{"threadId":"demo","runId":"a"}`, "demo", 400}, {`{"messages":[]}`, "", 400},
-		{request + strings.Repeat(" ", 256), "", 413},
-		{strings.Replace(request, "demo", "bad/id", 1), "", 400},
+		{"", 400}, {strings.Replace(request, "demo", "private", 1), 403}, {request + "{}", 400},
+		{`{"threadId":"demo","runId":"a"}`, 400}, {`{"messages":[]}`, 400},
+		{request + strings.Repeat(" ", 256), 413}, {strings.Replace(request, "demo", "bad/id", 1), 400},
 	} {
-		if w := send(h, "POST", "/agent", tc.body, "X-Session-ID", tc.sid); w.Code != tc.status || strings.Contains(w.Body.String(), "internal details") {
+		if w := send(h, "POST", "/agent/run", tc.body); w.Code != tc.status || strings.Contains(w.Body.String(), "internal details") {
 			t.Fatal(w.Code, w.Body)
 		}
 	}
 	for _, headers := range [][]string{{"Last-Event-ID", "0"}, {"X-Run-ID", "a"}} {
-		if w := send(h, "POST", "/agent", request, headers...); w.Code != 400 {
+		if w := send(h, "POST", "/agent/run", request, headers...); w.Code != 400 {
 			t.Fatal(w.Code)
 		}
 	}
@@ -67,7 +63,13 @@ func TestDatabaseReplay(t *testing.T) {
 		r.OnCompleted = func(_ context.Context, r *einoai.RunResult) error { results <- r; return nil }
 		return nil
 	}, LoadLatest: func(context.Context, string) (*einoai.RunResult, error) { loads++; return saved, nil }})
-	original := post(h, request).Body.String()
+	if w := post(h, request); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	original := post(h, "").Body.String()
+	if !strings.Contains(original, "received hello") || !strings.Contains(original, `"progress":50`) || strings.Contains(original, "private") {
+		t.Fatal(original)
+	}
 	if got := post(h, "").Body.String(); got != original || loads != 0 {
 		t.Fatal(got)
 	}
@@ -81,7 +83,7 @@ func TestDatabaseReplay(t *testing.T) {
 		t.Fatal("missing history")
 	}
 	cache.FlushAll()
-	if w := send(h, "POST", "/agent", "", "X-Session-ID", "demo", "Last-Event-ID", "1"); w.Code != 409 {
+	if w := send(h, "GET", "/agent/threads/demo", "", "Last-Event-ID", "1"); w.Code != 200 || w.Body.String() != original {
 		t.Fatal(w.Code)
 	}
 	if got := post(h, "").Body.String(); got != original || loads != 2 || a.starts.Load() != 1 {
@@ -112,14 +114,14 @@ func TestStopDeleteAndInterruptTTL(t *testing.T) {
 		}
 		switch action {
 		case "stop":
-			if w := send(h, "DELETE", "/agent", "", "X-Session-ID", "demo", "X-Run-ID", "stale"); w.Code != 404 {
+			if w := send(h, "POST", "/agent/threads/demo/cancel", "", "X-Run-ID", "stale"); w.Code != 404 {
 				t.Fatal(w.Code)
 			}
-			if w := send(h, "DELETE", "/agent", "", "X-Session-ID", "demo", "X-Run-ID", "one"); w.Code != 202 || !called {
+			if w := send(h, "POST", "/agent/threads/demo/cancel", "", "X-Run-ID", "one"); w.Code != 202 || !called {
 				t.Fatal(w.Code, w.Body)
 			}
 		case "delete":
-			if w := send(h, "DELETE", "/sessions/demo", ""); w.Code != 202 || !called {
+			if w := send(h, "DELETE", "/agent/threads/demo", ""); w.Code != 202 || !called {
 				t.Fatal(w.Code, w.Body)
 			}
 		case "expire":
@@ -156,9 +158,9 @@ func TestDatabaseReplayAfterInterrupt(t *testing.T) {
 	cache.FlushAll()
 	w := post(h, "")
 	body := w.Body.String()
-	if w.Code != 200 || strings.Count(body, "TEXT_MESSAGE_START") != 2 || strings.Count(body, "TEXT_MESSAGE_END") != 2 ||
+	if w.Code != 200 || strings.Count(body, `"role":"assistant"`) != 2 ||
 		!strings.Contains(body, "received hello") || !strings.Contains(body, "reply true") || strings.Contains(body, "Continue?") ||
-		strings.Count(body, "ACTIVITY_SNAPSHOT") != 1 || a.starts.Load() != 1 || a.resumes.Load() != 1 {
+		strings.Count(body, `"role":"activity"`) != 1 || a.starts.Load() != 1 || a.resumes.Load() != 1 {
 		t.Fatal(w.Code, body)
 	}
 }

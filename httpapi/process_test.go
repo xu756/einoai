@@ -24,7 +24,7 @@ func TestRedisProcessRestart(t *testing.T) {
 	sid := os.Getenv("EINOAI_CHILD_THREAD")
 	if sid != "" {
 		server := handler(t, addr, httpapi.Config{Agent: &agent{pause: true}})
-		w := send(server, "POST", "/agent", strings.Replace(request, "demo", sid, 1))
+		w := send(server, "POST", "/agent/run", strings.Replace(request, "demo", sid, 1))
 		if interruptID(t, w) == "" {
 			t.Fatal(w.Body)
 		}
@@ -44,9 +44,9 @@ func TestRedisProcessRestart(t *testing.T) {
 	}
 	a := &agent{}
 	server := httpapi.New(svc, httpapi.Config{Agent: a})
-	reload := send(server, "POST", "/agent", "", "X-Session-ID", sid)
+	reload := send(server, "GET", "/agent/threads/"+sid, "")
 	id := interruptID(t, reload)
-	w := send(server, "POST", "/agent", strings.Replace(reply("two", id, "true"), "demo", sid, 1))
+	w := send(server, "POST", "/agent/run", strings.Replace(reply("two", id, "true"), "demo", sid, 1))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "reply true") || a.starts.Load() != 0 || a.resumes.Load() != 1 {
 		t.Fatalf("not restored: %d %s", w.Code, w.Body)
 	}

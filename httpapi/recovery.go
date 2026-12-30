@@ -14,60 +14,93 @@ func matchesRun(r *http.Request, run *einoai.RunInfo) bool {
 	return expected == "" || expected == run.ExchangeID
 }
 
-func (h handler) recoverTurn(w http.ResponseWriter, r *http.Request, sid string, after int64) {
-	ctx := r.Context()
-	run, err := h.svc.LatestRun(ctx, sid)
+func (h handler) getThread(w http.ResponseWriter, r *http.Request) {
+	ctx, id := r.Context(), r.PathValue("threadId")
+	after, err := cursor(r)
+	if err != nil {
+		invalid(w, err)
+		return
+	}
+	run, err := h.svc.LatestRun(ctx, id)
 	if err != nil {
 		failure(w, err)
 		return
 	}
-	var saved *einoai.RunResult
-	if run == nil && h.config.LoadLatest != nil {
-		saved, err = h.config.LoadLatest(ctx, sid)
+	if run != nil && !matchesRun(r, run) {
+		failure(w, einoai.ErrRunNotFound)
+		return
+	}
+	if run != nil && (run.Status == einoai.RunStatusQueued || run.Status == einoai.RunStatusRunning || run.Status == einoai.RunStatusInterrupted) {
+		h.attach(w, r, run, after, true)
+		return
+	}
+	// The stream is closed. A full JSON snapshot replaces the browser state,
+	// even when a reconnect races the final SSE frame.
+	if load := h.config.LoadThread; load != nil {
+		thread, err := load(ctx, id)
 		if err != nil && !errors.Is(err, einoai.ErrRunNotFound) {
 			failure(w, errRunFailed)
 			return
 		}
-		if err == nil && saved != nil {
-			run = saved.Run
-			if run == nil || run.SessionID != sid || run.Status != einoai.RunStatusCompleted {
+		if thread != nil && err == nil {
+			if thread.ThreadID != id {
 				failure(w, errRunFailed)
 				return
 			}
-			if after >= 0 {
-				// A snapshot stores messages, not the original token boundaries.
-				writeError(w, http.StatusConflict, errors.New("original stream expired, retry without Last-Event-ID"))
+			if thread.Status != "streaming" || run == nil {
+				writeJSON(w, http.StatusOK, thread)
 				return
 			}
 		}
 	}
-	if run == nil || !matchesRun(r, run) {
+	var stream einoai.EventStream
+	if run != nil {
+		stream, err = h.svc.SubscribeEvents(ctx, einoai.SubscribeRequest{SessionID: id, RunID: run.RunID})
+	} else if load := h.config.LoadLatest; load != nil {
+		var saved *einoai.RunResult
+		saved, err = load(ctx, id)
+		if err == nil && saved != nil {
+			run = saved.Run
+			if run == nil || run.SessionID != id {
+				failure(w, errRunFailed)
+				return
+			}
+			stream, err = einoai.ReplayResult(ctx, saved)
+		}
+	}
+	if err != nil {
+		failure(w, err)
+		return
+	}
+	if stream == nil {
 		failure(w, einoai.ErrRunNotFound)
 		return
 	}
-	h.attach(w, r, run, after, true, saved)
+	defer stream.Close()
+	if run.Metadata["protocol"] != "ag-ui" || !matchesRun(r, run) {
+		failure(w, einoai.ErrRunNotFound)
+		return
+	}
+	detail, err := agui.ReadThread(ctx, run, stream, h.config.Visibility)
+	if err != nil {
+		failure(w, errRunFailed)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
 }
 
-func (h handler) attach(w http.ResponseWriter, r *http.Request, run *einoai.RunInfo, after int64, history bool, saved *einoai.RunResult) {
+func (h handler) attach(w http.ResponseWriter, r *http.Request, run *einoai.RunInfo, after int64, history bool) {
 	if run.ExchangeID == "" || run.Metadata["protocol"] != "ag-ui" {
 		writeError(w, http.StatusConflict, errors.New("not an AG-UI run"))
 		return
 	}
-	var err error
-	var events einoai.EventStream
-	if saved != nil {
-		events, err = einoai.ReplayResult(r.Context(), saved)
-	} else {
-		events, err = h.svc.SubscribeEvents(r.Context(), einoai.SubscribeRequest{SessionID: run.SessionID, RunID: run.RunID})
-	}
+	events, err := h.svc.SubscribeEvents(r.Context(), einoai.SubscribeRequest{SessionID: run.SessionID, RunID: run.RunID})
 	if err != nil {
 		failure(w, err)
 		return
 	}
 	defer events.Close()
-	w.Header().Set("X-Session-ID", run.SessionID)
 	w.Header().Set("X-Run-ID", run.ExchangeID)
-	// Once the stream starts only AG-UI terminal events can report errors.
 	_ = agui.WriteStream(r.Context(), w, run, events, after, history, h.config.Visibility)
 }
 

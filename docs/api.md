@@ -1,15 +1,14 @@
 # AG-UI HTTP 接口
 
-以下路径以 `httpapi.Config{Prefix: "/api"}` 为例。空前缀时直接使用 `/agent` 和 `/sessions/{session}`。协议参考 [AG-UI HTTP 与 SSE](https://docs.ag-ui.com/spec/1.0/basic/transports/http-sse) 和 [Interrupt / Resume](https://docs.ag-ui.com/spec/1.0/basic/patterns/interrupt-resume)。
+前端调用示例与 [ai-chat-config.ts](https://github.com/xu756/ui/blob/main/apps/playground/src/lib/ai-chat-config.ts) 对齐。`httpapi.Config{Prefix: "/api"}` 对应下表路径。`stream` 遵循 [AG-UI HTTP/SSE](https://docs.ag-ui.com/spec/1.0/basic/transports/http-sse) 和 [Interrupt / Resume](https://docs.ag-ui.com/spec/1.0/basic/patterns/interrupt-resume)。线程查询、列表、取消和删除是宿主应用的 HTTP 接口，采用 AG-UI 的消息和状态结构。
 
 | 操作 | 请求 | 成功时 |
 | --- | --- | --- |
-| 发起任务、回答审批 | `POST /api/agent`，JSON 格式的 `RunAgentInput` | AG-UI 事件流 |
-| 页面刷新或断线续读 | `POST /api/agent`，空请求体及 `X-Session-ID` | 回放并接上实时事件 |
-| 停止运行或移除待审批任务 | `DELETE /api/agent`，指定 `X-Session-ID` | `202 {"ok":true}` |
-| 删除整个会话 | `DELETE /api/sessions/{session}` | `202 {"ok":true}` |
-
-带正文的 POST 使用标准 AG-UI 字段。空 POST、会话头、SSE 游标和 DELETE 是本包的 HTTP 扩展。普通 AG-UI 客户端无需了解这些扩展。POST 不接受查询参数。
+| `stream` | `POST /api/agent/run`，提交 `RunAgentInput` | `text/event-stream` |
+| `getThread` | `GET /api/agent/threads/{threadId}` | 活动或中断返回 SSE，已结束返回 JSON |
+| `cancelRun` | `POST /api/agent/threads/{threadId}/cancel` | `202 {"ok":true}` |
+| `clearThread` | `DELETE /api/agent/threads/{threadId}` | `202 {"ok":true}` |
+| `listThreads` | `GET /api/agent/threads?q=关键词` | `200`，线程摘要数组，可省略 `q` |
 
 ## 创建与重试
 
@@ -28,7 +27,7 @@
 
 `threadId`、`runId`、`messages` 必填。默认请求上限 16 MiB，可通过 `MaxBodyBytes` 修改。普通请求需包含可用输入。`messages` 可传对话历史。用户和工具消息支持文本或内容分段，媒体可用 `image`、`audio`、`video`、`document`，能否处理相应内容取决于模型。
 
-- `threadId` 对应 `RunInfo.SessionID`。若同时传 `X-Session-ID`，两者必须相同。会话 ID 不能有路径分隔符、控制字符或首尾空白。
+- `threadId` 是前端唯一的线程标识。创建与恢复放在 JSON 请求体中，其他单线程操作放在路径中。路径段用 `encodeURIComponent(threadId)` 编码，ID 不能有路径分隔符、控制字符或首尾空白。
 - `runId` 对应 `RunInfo.ExchangeID`，每次新运行和人工恢复都使用唯一值。`RunInfo.RunID` 是服务端内部任务 ID，跨多次人工恢复保持不变，用于检查点和业务关联。
 - 同一个会话只能有一个执行中或等待输入的任务。重试最新的同一 `runId` 可以重读该段输出。运行中带另一个 `runId` 新建任务会返回 409。客户端仍应对有副作用的业务操作做持久化幂等处理。
 - `context` 按用户数据传递。`state` 可在 ADK 会话键 `agui.state` 中读取，其值为 JSON 字符串。`forwardedProps` 供 `Configure` 读取。`parentRunId` 可标识父运行。
@@ -36,7 +35,7 @@
 
 ## SSE 事件
 
-成功响应为 `text/event-stream`，携带 `X-Session-ID`、`X-Run-ID`。每帧 `data` 对应一个 JSON 事件，以空行分隔。下例表示一段正常文本。
+成功响应为 `text/event-stream`，携带 `X-Run-ID`。每帧 `data` 对应一个 JSON 事件，以空行分隔。下例表示一段正常文本。
 
 ```text
 id: 0
@@ -95,13 +94,17 @@ Agent 可通过 `adk.StatefulInterrupt` 暂停，工具可通过 `tool.Interrupt
 }
 ```
 
-保留 `threadId`，新建 `runId`，把返回的 `interrupts[].id` 原样用作 `interruptId`。回答时无需再次提供原始输入，`messages` 可传空数组。
+保留 `threadId`，新建 `runId`，把返回的 `interrupts[].id` 原样用作 `interruptId`。按协议带上当前累计消息和共享状态。Eino 使用 Redis 的检查点恢复执行。
 
 ```json
 {
   "threadId": "thread-42",
   "runId": "run-b",
-  "messages": [],
+  "messages": [
+    {"id":"msg-1","role":"user","content":"查一下东京天气"},
+    {"id":"text_1","role":"assistant","content":"已生成报告，准备提交。"}
+  ],
+  "state":{"city":"Tokyo"},
   "resume": [{"interruptId":"example_0","status":"resolved","payload":false}]
 }
 ```
@@ -113,22 +116,36 @@ Agent 可通过 `adk.StatefulInterrupt` 暂停，工具可通过 `tool.Interrupt
 ## 刷新与续读
 
 ```sh
-url=http://127.0.0.1:8080/api/agent
-
-# 页面状态全部丢失
-curl -N -X POST "$url" -H 'X-Session-ID: thread-42'
-
-# 已保留页面状态，只补收游标之后的帧
-curl -N -X POST "$url" -H 'X-Session-ID: thread-42' \
-  -H 'X-Run-ID: run-b' -H 'Last-Event-ID: 8'
+base=http://127.0.0.1:8080/api/agent/threads
+curl -N "$base/thread-42"
+curl -N "$base/thread-42" -H 'X-Run-ID: run-b' -H 'Last-Event-ID: 8'
+curl -G "$base" --data-urlencode 'q=东京'
 ```
 
-浏览器使用 `fetch` 发空 POST，按 SSE 逐帧消费。不要发送 `{}`。如果前端仅保存会话 ID，重建本地视图时从第一帧开始。消息快照来自本次请求中的可见消息，服务端后加的指令和私有历史不会自动公开。
+- 执行中返回 SSE，先回放再接实时流。等待人工输入时，SSE 回放到 `RUN_FINISHED.outcome.interrupts` 后结束。经历过多次中断时，前面的运行合并为消息及状态快照，只有当前运行的审批可交互。
+- 页面全部状态丢失时直接 GET。保留页面状态时可带最近收到的 SSE `id` 作为 `Last-Event-ID`，并使用相同的 `X-Run-ID`，避免跨运行误用游标。帧序号可能跳号，请始终使用实际收到的值。
+- 运行已结束时返回完整 JSON，客户端应替换当前视图。示例通过 `LoadThread` 读取 SQLite。若服务在 Redis 发布终态后、数据库更新前退出，示例会尝试在下次读取时从仍保留的 Redis 事件修复记录。线程不存在时返回 404。GET 从不重新执行模型或工具。
 
-1. 优先取 Redis 当前任务，否则取最近保留的终态任务。运行中会先补历史再等待新事件。等待审批时回放到中断事件，完成后回放到结束事件。
-2. 完整回放可能含多组 `RUN_STARTED` 和 `RUN_FINISHED`。前端应读到连接结束，以最后一组为准，回放历史审批和工具时禁止重复触发业务动作。
-3. `Last-Event-ID` 是当前任务的 SSE 帧序号，从 0 开始，跨同一任务的恢复段连续。建议和 `X-Run-ID` 一起使用，避免切到新任务后错用旧游标。若指定的运行已变化，返回 404，可用会话 ID 从头读。
-4. Redis 未命中时，若配置了 `LoadLatest`，服务会尝试从业务数据库读取最近完成的 `RunResult`，重建一段 AG-UI SSE。聚合结果不保留原始 token 边界。带旧游标时返回 409，去掉游标并重建页面。Redis 连接故障与缓存未命中分别处理。
+已结束线程示例
+
+```json
+{
+  "threadId": "thread-42",
+  "title": "东京天气",
+  "status": "completed",
+  "state": {"city":"Tokyo"},
+  "messages": [
+    {"id":"u1","role":"user","content":"东京天气"},
+    {"id":"a1","role":"assistant","content":"示例天气为晴。"}
+  ]
+}
+```
+
+列表直接返回 `AIThreadSummary[]`。匹配标题、预览、用户或助手的消息文本，`q` 中的百分号和下划线按字面匹配。`updatedAt` 使用带时区的时间字符串，`status` 为 `idle` 或 `streaming`。没有结果时返回 `[]`。如果发送了 `forwardedProps.modelId` 或 `forwardedProps.reasoningEffort`，示例会记住这两个界面选项。模型仍由服务端配置。
+
+```json
+[{"id":"thread-42","title":"东京天气","updatedAt":"2026-12-30T10:00:00Z","preview":"示例天气为晴。","status":"idle"}]
+```
 
 ## 卡片与状态
 
@@ -138,27 +155,26 @@ curl -N -X POST "$url" -H 'X-Session-ID: thread-42' \
 gen.Send(&adk.AgentEvent{Output: &adk.AgentOutput{
     CustomizedOutput: einoai.UIEvent{
         "type": "ACTIVITY_SNAPSHOT", "messageId": "weather-42",
-        "activityType": "weather",
+        "activityType": "weather_card",
         "content": map[string]any{"city": "Tokyo", "temperature": 23},
     },
 }})
 ```
 
-用同一个 `messageId` 发 `ACTIVITY_DELTA` 可更新该卡片。`STATE_SNAPSHOT` 和 `STATE_DELTA` 用于共享状态。也可发送步骤、自定义及子 Agent 事件。业务方需要保证事件字段符合相应的 AG-UI schema。运行、文本和工具生命周期事件由框架生成。只有显式的 `einoai.UIEvent` 才会公开，普通 `CustomizedOutput` 不会透传。
+用同一个 `messageId` 发 `ACTIVITY_DELTA` 可更新该卡片。`STATE_SNAPSHOT` 和 `STATE_DELTA` 用于共享状态。也可发送步骤、自定义及子 Agent 事件。[前端接入文档](frontend.md) 说明如何注册业务组件和审批按钮。业务方需要保证事件字段符合相应的 AG-UI schema。运行、文本和工具生命周期事件由框架生成。只有显式的 `einoai.UIEvent` 才会公开，普通 `CustomizedOutput` 不会透传。
 
 ## 停止与删除
 
 ```sh
-curl -X DELETE http://127.0.0.1:8080/api/agent \
-  -H 'X-Session-ID: thread-42' -H 'X-Run-ID: run-b'
-curl -X DELETE http://127.0.0.1:8080/api/sessions/thread-42
+curl -X POST http://127.0.0.1:8080/api/agent/threads/thread-42/cancel
+curl -X DELETE http://127.0.0.1:8080/api/agent/threads/thread-42
 ```
 
-停止操作仅移除活动任务，包括等待审批的任务。可选的 `X-Run-ID` 防止旧页面停止其他运行。删除会话则清除该会话在 Redis 中的全部运行、事件及检查点。Redis 清理成功后分别调用 `AfterStop(ctx, sessionID, runID)` 或 `AfterDelete(ctx, sessionID)`。其中 `runID` 是内部任务 ID。回调失败返回 500，Redis 清理不会回滚，业务侧应支持幂等和补偿。
+取消会移除当前活动任务、回放和检查点，保留 SQLite 中已经提交的消息，线程回到 `idle`，无活动任务时返回 404。可以附带 `X-Run-ID` 防止旧页面停止别的运行。删除则清除该线程全部 Redis 数据和 SQLite 记录。Redis 先清理，成功后调用 `AfterStop` 或 `AfterDelete`。回调失败返回 500，应用需要幂等处理和补偿。
 
 ## 业务接入与错误
 
 - `Authorize` 在创建、恢复、重读、停止和删除前检查会话权限。部署在浏览器可访问的域名时，按业务需要配置认证、CORS 及请求头暴露，关闭 SSE 代理缓冲。
 - `Configure` 在创建和恢复时绑定 Agent、运行选项及回调。并发请求可能多次进入配置函数，请在 `OnStarted` 做首次执行才需要的写操作。来自浏览器的角色、工具结果和状态都应按不可信输入处理。可在 `Configure` 检查或替换 `req.Messages`，服务端私有提示词留在 Agent 中。
 - `OnCompleted` 接收成功结果，`OnTerminated` 接收成功、失败或取消结果。等待输入时不会触发完成回调。落库可按内部任务 ID 做幂等保存。`LoadLatest` 需返回同一会话的已完成结果，保留 `Run` 及其 `Metadata`、`Output`、`UIEvents`、`Usage` 和 `FinishReason`。找不到时返回 `nil, nil`。
-- SSE 开始前返回 JSON 格式的 `{"error":"..."}`。400 表示请求无效，403 表示无访问权限，404 表示目标不存在或运行已变化，409 表示会话忙、审批已失效、检查点不匹配或旧游标不可用，413 表示正文过大，500 表示内部错误。SSE 开始后使用 `RUN_ERROR`。
+- SSE 开始前返回 JSON 格式的 `{"error":"..."}`。400 表示请求无效，403 表示无访问权限，404 表示目标不存在或运行已变化，409 表示会话忙、审批已失效、检查点不匹配，413 表示正文过大，500 表示内部错误。SSE 开始后使用 `RUN_ERROR`。

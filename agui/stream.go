@@ -22,11 +22,10 @@ type Visibility struct {
 
 type event = map[string]any
 type encoder struct {
-	out          *sse.Writer
+	write        func(any, bool) error
 	run          *einoai.RunInfo
 	visibility   Visibility
 	current      string
-	history      bool
 	tools        []string
 	open         []string
 	visibleCalls map[string]bool
@@ -34,13 +33,52 @@ type encoder struct {
 }
 
 func (w *encoder) emit(e event) error {
-	return w.out.Write(e, w.history || w.current == w.run.ExchangeID)
+	return w.write(e, w.current == w.run.ExchangeID)
 }
 
-// WriteStream replays canonical persisted events. A new resume request sees
-// just its own exchange. A reload can rebuild all prior exchanges as well.
+// WriteStream emits exactly one AG-UI run. A reconnect after an approval
+// starts with snapshots of earlier exchanges, never with old interrupts.
 func WriteStream(ctx context.Context, rw http.ResponseWriter, run *einoai.RunInfo, stream einoai.EventStream, after int64, history bool, visibility Visibility) error {
-	w := encoder{out: sse.New(rw, after), run: run, history: history, visibility: visibility, visibleCalls: map[string]bool{}}
+	out := sse.New(rw, after)
+	var prior *projection
+	started := false
+	return encode(ctx, run, stream, visibility, func(v any, current bool) error {
+		if history && !current {
+			if prior == nil {
+				prior = newProjection(&Thread{})
+			}
+			if err := prior.apply(v); err != nil {
+				return err
+			}
+		}
+		if err := out.Write(v, current); err != nil {
+			return err
+		}
+		e, ok := v.(event)
+		if !ok || e["type"] != "RUN_STARTED" {
+			return nil
+		}
+		if !started {
+			started = true
+			return nil
+		}
+		// Reserve both cursor positions on POST as well as GET, even when
+		// the requesting client already has the baseline in memory.
+		if !current || prior == nil {
+			_ = out.Write(nil, false)
+			return out.Write(nil, false)
+		}
+		prior.flush()
+		t := prior.thread
+		if err := out.Write(event{"type": "STATE_SNAPSHOT", "snapshot": t.State}, t.State != nil); err != nil {
+			return err
+		}
+		return out.Write(event{"type": "MESSAGES_SNAPSHOT", "messages": t.Messages}, len(t.Messages) > 0)
+	})
+}
+
+func encode(ctx context.Context, run *einoai.RunInfo, stream einoai.EventStream, visibility Visibility, write func(any, bool) error) error {
+	w := encoder{write: write, run: run, visibility: visibility, visibleCalls: map[string]bool{}}
 	if names, ok := run.Metadata["frontend_tools"].(string); ok {
 		_ = json.Unmarshal([]byte(names), &w.tools)
 	}
@@ -197,7 +235,7 @@ func (w *encoder) consume(ev *einoai.RunEvent) (bool, error) {
 }
 
 func (w *encoder) emitRaw(data string) error {
-	return w.out.Write(json.RawMessage(data), w.history || w.current == w.run.ExchangeID)
+	return w.write(json.RawMessage(data), w.current == w.run.ExchangeID)
 }
 
 func (w *encoder) message(kind einoai.EventType, id, delta string, reasoning bool) error {
