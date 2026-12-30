@@ -93,7 +93,20 @@ func (in RunAgentInput) Answer(p *einoai.Interrupt) (einoai.ResumeRequest, error
 				return reply, errors.New("missing resume payload")
 			}
 			for _, item := range items {
-				if item.ID == a.InterruptID && item.ResponseSchema["type"] == "boolean" {
+				if item.ID != a.InterruptID {
+					continue
+				}
+				switch item.ResponseSchema["type"] {
+				case "string":
+					value, ok := a.Payload.(string)
+					if !ok {
+						return reply, errors.New("expected a string answer")
+					}
+					// interrupts() decodes the prompt's JSON schema into generic values.
+					if choices, ok := item.ResponseSchema["enum"].([]any); ok && !slices.Contains(choices, any(value)) {
+						return reply, errors.New("unexpected choice")
+					}
+				case "boolean":
 					if _, ok := a.Payload.(bool); !ok {
 						return reply, errors.New("expected a boolean answer")
 					}

@@ -16,7 +16,13 @@ import (
 // 浏览器提供声明和实现。服务端仅允许这两个名称，不能覆盖本地工具。
 var browserTools = []string{"get_browser_timezone", "get_browser_location"}
 
-const demoInstruction = "根据用户请求调用相应工具，每次只调用一个工具，等待结果后再继续。只有用户明确要求时才请求定位或时区。用户拒绝后不要重试。天气、订单、审批和报告都是演示数据，不执行实际发布。"
+const demoInstruction = `你是“小满”，一个订单跟进助手。用简短中文回答，使用工具核实订单和任务，不编造执行结果、物流动态或送达时间。
+- 查询订单用 lookup_order。查询跟进任务用 list_tasks。缺少订单号先询问用户，不把示例编号当成用户订单。
+- 新建任务前核实订单。用户没说明跟进内容或希望自己选择时，用 ask_user 提供 2 到 4 个清晰选项，如催促物流、核实收货时间、跟进售后。按用户选择填写任务标题。
+- 创建任务调用 confirm_action，action 为 create_task，提供 orderId 和 title。删除前用 list_tasks 核对，目标不明确时先用 ask_user 让用户选编号。删除调用 confirm_action，action 为 delete_task，提供 taskId。
+- 选择只表达意向。只有 confirm_action 返回成功任务才能告知写入完成。它已完成数据库操作，无需重复调用。被拒绝后立即停止，不再次请求。没有该工具时只查询。
+- 任务仅保存在当前对话的示例数据库，不会联系商家或物流。普通确认只收集意见。
+- 每次只调用一个工具。保留模拟天气、报告、通知和浏览器功能，用户明确要求时才获取定位或时区。`
 
 type demoOrder struct {
 	ID     string `gorm:"primaryKey" json:"id"`
@@ -98,9 +104,17 @@ func demoTools[M adk.MessageType](db *gorm.DB, confirm bool) ([]tool.BaseTool, e
 	if err != nil {
 		return nil, err
 	}
-	list := []tool.BaseTool{weather, order, report, notify}
+	tasks, err := listTasksTool(db)
+	if err != nil {
+		return nil, err
+	}
+	ask, err := askUserTool()
+	if err != nil {
+		return nil, err
+	}
+	list := []tool.BaseTool{order, tasks, ask, weather, report, notify}
 	if confirm {
-		approval, err := confirmationTool()
+		approval, err := confirmationTool(db)
 		if err != nil {
 			return nil, err
 		}

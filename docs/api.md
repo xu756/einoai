@@ -30,7 +30,7 @@
 - `threadId` 是前端唯一的线程标识。创建与恢复放在 JSON 请求体中，其他单线程操作放在路径中。路径段用 `encodeURIComponent(threadId)` 编码，ID 不能有路径分隔符、控制字符或首尾空白。
 - `runId` 对应 `RunInfo.ExchangeID`，每次新运行和人工恢复都使用唯一值。`RunInfo.RunID` 是服务端内部任务 ID，跨多次人工恢复保持不变，用于检查点和业务关联。
 - 同一个会话只能有一个执行中或等待输入的任务。重试最新的同一 `runId` 可以重读该段输出。运行中带另一个 `runId` 新建任务会返回 409。客户端仍应对有副作用的业务操作做持久化幂等处理。
-- `context` 按用户数据传递。`state` 可在 ADK 会话键 `agui.state` 中读取，其值为 JSON 字符串。`forwardedProps` 供 `Configure` 读取。`parentRunId` 可标识父运行。
+- `context` 按用户数据传递。后端可通过 ADK 会话键 `agui.thread_id` 读取当前对话编号。`state` 可在 ADK 会话键 `agui.state` 中读取，其值为 JSON 字符串。`forwardedProps` 供 `Configure` 读取。`parentRunId` 可标识父运行。
 - `tools` 声明前端动作的名称、描述和参数 schema，由模型选项传入。后端工具继续在 Eino 注册。前端传入的工具声明不会自动注册可执行的 Go 工具。Gin 示例按名称过滤声明，通过 `agui.FrontendTools` 中间件让模型选择浏览器工具。详见[前端接入](frontend.md)。
 
 ## SSE 事件

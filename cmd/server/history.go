@@ -15,7 +15,7 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// SQLite holds only the public thread and its ordered AG-UI messages. Redis
+// SQLite holds demo business data and public thread messages. Redis
 // owns execution, event cursors and checkpoints. JobID fences late callbacks.
 type threadRow struct {
 	ID              string `gorm:"primaryKey"`
@@ -56,7 +56,7 @@ func openHistory(path string) (*historyStore, error) {
 	}
 	// Serialize writers and keep an in-memory test database on one connection.
 	conn.SetMaxOpenConns(1)
-	if err = db.AutoMigrate(&threadRow{}, &messageRow{}, &demoOrder{}); err != nil {
+	if err = db.AutoMigrate(&threadRow{}, &messageRow{}, &demoOrder{}, &followUpTask{}); err != nil {
 		conn.Close()
 		return nil, err
 	}

@@ -33,6 +33,21 @@ go run .
 | `REDIS_ADDR`、`REDIS_PASSWORD`、`REDIS_DB` | 默认连接 `127.0.0.1:6379` 的 DB 1 |
 | `RUN_TIMEOUT`、`INTERRUPT_TTL`、`REDIS_TTL` | 分别为 `10m`、`24h`、`1h` |
 
+## 小满 · 订单跟进助手
+
+在 [Playground](../../docs/frontend.md) 的 `/ai` 里点击“跟进订单 A1001”，或直接发送“查一下 A1001，再让我选跟进内容，确认后建任务”。模型会根据输入选择工具。示例默认开启 `ENABLE_CONFIRM_TOOL`，关闭后不注册写入工具。
+
+| 目的 | 后端工具 | 结果 |
+| --- | --- | --- |
+| 查看订单和任务 | `lookup_order`、`list_tasks` | 直接查询，可按订单号过滤 |
+| 选择方案 | `ask_user` | 单选或自填，返回字符串，不修改数据库 |
+| 新建任务 | `confirm_action`，参数含 `action: "create_task"`、`orderId`、`title` | 核实订单，批准后返回任务编号 |
+| 删除任务 | `confirm_action`，参数含 `action: "delete_task"`、`taskId` | 查出待删行并展示，批准后仅删除核对过的记录 |
+
+[任务实现](tasks.go) 使用 GORM 自动创建 `follow_up_tasks`。同一对话、订单、标题的任务不会重复创建。任务数据与对话历史分开，清空聊天不删除任务，使用相同 `threadId` 可再次查询。历史查询卡片是快照，操作后可重新查询。此例不联系外部物流。生产环境请使用登录用户或租户隔离数据，`threadId` 仅表示对话范围。
+
+[流程测试](tasks_test.go) 覆盖选项校验、重载检查点、重复提交、跨对话访问、拒绝及确认删除。可在 `cmd/server` 运行 `go test -run TestTaskWorkflow -v`，无需外部模型密钥。
+
 ## Playground 联调
 
 按[前端接入指南](../../docs/frontend.md)打开 `/ai`，在新对话中选择天气、订单、审批、时区、定位、动态报告或通知。订单查询会读取 SQLite 自动创建的 `demo_orders` 表和示例记录 `A1001`。报告为演示进度加入了短暂延时。通知只刷新界面，不删除或修改对话。
@@ -53,7 +68,7 @@ curl -N "$base/run" -H 'Content-Type: application/json' \
 curl -N "$base/threads/approval"
 ```
 
-[tool.go](tool.go) 里的 `get_weather` 返回模拟天气，前端的 `toolRenderers.get_weather` 可以直接使用。`confirm_action` 使用 Eino `tool.Interrupt`，通过 `tool.GetResumeContext[bool]` 收到 `true` 或 `false`，返回 `{"approved":true}` 或 `{"approved":false}`。演示没有真实发布操作。前端在 `RUN_FINISHED.outcome.interrupts` 中取出问题，以 `toolCallId` 匹配卡片，以 `id` 回答问题。请求示例见[人工恢复](../../docs/api.md#人工恢复)。
+[tool.go](tool.go) 里的 `get_weather` 返回模拟天气，前端的 `toolRenderers.get_weather` 可以直接使用。`confirm_action` 使用 Eino `tool.StatefulInterrupt`，通过 `tool.GetResumeContext[bool]` 收到 `true` 或 `false`，普通确认返回 `{"approved":true}` 或 `{"approved":false}`，任务操作还会返回执行结果。演示没有真实发布操作。前端在 `RUN_FINISHED.outcome.interrupts` 中取出问题，以 `toolCallId` 匹配卡片，以 `id` 回答问题。请求示例见[人工恢复](../../docs/api.md#人工恢复)。
 
 是否发起工具调用取决于模型。可以执行 `go test -v ./...` 用本地模拟模型验证工具回传、卡片、通知、审批、断线、取消和历史存取，无需模型密钥。
 

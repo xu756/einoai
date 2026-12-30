@@ -6,6 +6,9 @@
 
 | 起始卡片 | Eino 与 Gin | 前端 |
 | --- | --- | --- |
+| 跟进订单 A1001 | 查单后由 `ask_user` 收集意向，`confirm_action` 等待批准 | 选择事项，再确认创建 |
+| 查看跟进任务 | `list_tasks` 查询当前对话中的记录 | 从任务列表申请删除，再核对内容并确认 |
+| 选择跟进方案 | `ask_user` 只收集答案，允许填写其他内容 | `resume` 提交字符串或取消运行 |
 | 天气卡片 | `get_weather` 返回模拟天气 | `toolRenderers.get_weather` 显示温度、湿度和风速 |
 | 订单查询 | `lookup_order` 按订单号查 SQLite，默认有 `A1001` | `toolRenderers.lookup_order` 展示商品和状态 |
 | 人工确认 | `confirm_action` 中断，检查点保存在 Redis | `inlineInterruptTools` 关联审批卡片，用 `resume` 提交布尔值 |
@@ -15,7 +18,7 @@
 | 通知与刷新 | `notify_threads` 依次发送两个 CUSTOM 事件 | `onCustomEvent` 弹出通知并调用 `refreshThreads` |
 | 断线续读 | 服务端继续运行，保留事件和历史 | 刷新后按 `threadId` 加载已有结果或继续读流 |
 
-前端入口见 [配置](https://github.com/xu756/ui/blob/main/apps/playground/src/lib/ai-chat-config.ts)、[天气与审批](https://github.com/xu756/ui/blob/main/apps/playground/src/components/generative-ui.tsx) 和 [订单、浏览器工具与进度](https://github.com/xu756/ui/blob/main/apps/playground/src/components/agent-examples.tsx)。服务端见 [tool.go](../cmd/server/tool.go) 和 [demo.go](../cmd/server/demo.go)。
+前端入口见 [配置](https://github.com/xu756/ui/blob/main/apps/playground/src/lib/ai-chat-config.ts)、[任务、选择与审批](https://github.com/xu756/ui/blob/main/apps/playground/src/components/interaction-tools.tsx)、[天气](https://github.com/xu756/ui/blob/main/apps/playground/src/components/generative-ui.tsx) 和 [订单、浏览器工具与进度](https://github.com/xu756/ui/blob/main/apps/playground/src/components/agent-examples.tsx)。服务端见 [tool.go](../cmd/server/tool.go) 、[任务工具](../cmd/server/tasks.go) 和 [demo.go](../cmd/server/demo.go)。
 
 ## 浏览器工具需要两端各写一遍吗？
 
@@ -29,6 +32,6 @@
 
 ## 如何选择审批和通知
 
-- 如果服务端必须等人批准才能继续，在 Eino 工具中使用 `tool.Interrupt`。审批卡片以 `toolCallId` 关联问题，以 `interrupt.id` 和 `resume` 提交决定，拒绝也要明确回传 `false`。由后端校验操作者及目标资源。示例只演示决定，不执行发布。详见[人工恢复](api.md#人工恢复)。
+- 如果服务端必须等人批准才能继续，在 Eino 工具中使用 `tool.Interrupt`。审批卡片以 `toolCallId` 关联问题，以 `interrupt.id` 和 `resume` 提交决定，拒绝也要明确回传 `false`。由后端校验操作者及目标资源。任务操作使用 `tool.StatefulInterrupt` 保存已核验的操作和目标，批准后在服务端直接执行，普通确认只收集决定。详见[人工恢复](api.md#人工恢复)。
 - 需要在历史中看到最终状态时，使用 `ACTIVITY_SNAPSHOT.content` 和同一 `messageId` 的 `ACTIVITY_DELTA.patch`。SDK 和 SQLite 投影都会合并 JSON Patch。`STATE_DELTA` 使用 `delta` 字段。
 - 一次性副作用使用 `CUSTOM`。示例只在主动运行时处理 `toast` 与 `refresh_threads`，整个 GET 续读流都会忽略这两种通知，避免重复触发。若需要断线期间的通知也可靠送达，请使用业务事件 ID 去重。

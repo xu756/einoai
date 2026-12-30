@@ -32,7 +32,7 @@ func writeResponse(w http.ResponseWriter) {
 	}
 }
 
-func writeToolCall(w http.ResponseWriter, protocol, name, args string) {
+func writeToolCall(w io.Writer, protocol, name, args string) {
 	fixture := `data: {"id":"cc","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"__tool__","arguments":"__args__"}}]}}]}
 
 data: {"id":"cc","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}

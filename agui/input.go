@@ -189,7 +189,7 @@ func mediaPart(p types.InputContent) (schema.MessageInputPart, error) {
 // client actions only, never executable server-side Go tools.
 func (in RunAgentInput) Options() ([]adk.AgentRunOption, error) {
 	var opts []adk.AgentRunOption
-	values := map[string]any{}
+	values := map[string]any{"agui.thread_id": in.ThreadID}
 	if in.State != nil {
 		b, err := json.Marshal(in.State)
 		if err != nil {
@@ -210,9 +210,7 @@ func (in RunAgentInput) Options() ([]adk.AgentRunOption, error) {
 		}
 		values[frontendToolsKey] = string(b)
 	}
-	if len(values) > 0 {
-		opts = append(opts, adk.WithSessionValues(values))
-	}
+	opts = append(opts, adk.WithSessionValues(values))
 	return opts, nil
 }
 
