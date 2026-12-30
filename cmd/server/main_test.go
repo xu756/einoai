@@ -32,6 +32,45 @@ func writeResponse(w http.ResponseWriter) {
 	}
 }
 
+func writeToolCall(w http.ResponseWriter, protocol, name, args string) {
+	fixture := `data: {"id":"cc","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"__tool__","arguments":"__args__"}}]}}]}
+
+data: {"id":"cc","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+`
+	if protocol == "responses" {
+		fixture = `data: {"type":"response.created","response":{"id":"resp_tool","status":"in_progress","object":"response","output":[]}}
+
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"__tool__","id":"fc_1","call_id":"call_1","arguments":"","status":"in_progress"}}
+
+data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"__args__"}
+
+data: {"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"__args__"}
+
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"__tool__","arguments":"__args__","status":"completed"}}
+
+data: {"type":"response.completed","response":{"id":"resp_tool","status":"completed","object":"response","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"__tool__","arguments":"__args__","status":"completed"}]}}
+
+`
+	}
+	encoded, _ := json.Marshal(args)
+	fmt.Fprint(w, strings.NewReplacer("__tool__", name, `"__args__"`, string(encoded)).Replace(fixture))
+}
+
+func writeAnswer(w http.ResponseWriter, protocol string) {
+	if protocol == "responses" {
+		writeResponse(w)
+		return
+	}
+	fmt.Fprint(w, `data: {"id":"cc2","choices":[{"index":0,"delta":{"role":"assistant","content":"answer"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`)
+}
+
 func TestConfirmationToolRoundTrip(t *testing.T) {
 	for _, protocol := range []string{"chat", "responses"} {
 		t.Run(protocol, func(t *testing.T) {
@@ -43,43 +82,13 @@ func TestConfirmationToolRoundTrip(t *testing.T) {
 					if !strings.Contains(string(body), "confirm_action") {
 						t.Errorf("tool not bound %s", body)
 					}
-					if protocol == "chat" {
-						fmt.Fprint(w, `data: {"id":"cc","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"confirm_action","arguments":"{\"action\":\"Continue?\"}"}}]}}]}
-
-data: {"id":"cc","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
-
-data: [DONE]
-
-`)
-					} else {
-						fmt.Fprint(w, `data: {"type":"response.created","response":{"id":"resp_tool","status":"in_progress","object":"response","output":[]}}
-
-data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"confirm_action","id":"fc_1","call_id":"call_1","arguments":"","status":"in_progress"}}
-
-data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"action\":\"Continue?\"}"}
-
-data: {"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"action\":\"Continue?\"}"}
-
-data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"confirm_action","arguments":"{\"action\":\"Continue?\"}","status":"completed"}}
-
-data: {"type":"response.completed","response":{"id":"resp_tool","status":"completed","object":"response","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"confirm_action","arguments":"{\"action\":\"Continue?\"}","status":"completed"}]}}
-
-`)
-					}
+					writeToolCall(w, protocol, "confirm_action", `{"action":"Continue?"}`)
 					return
 				}
 				if !strings.Contains(string(body), "call_1") || !strings.Contains(string(body), `approved\":true`) {
 					t.Errorf("missing tool reply: %s", body)
 				}
-				if protocol == "responses" {
-					writeResponse(w)
-					return
-				}
-				fmt.Fprint(w, `data: {"id":"cc2","choices":[{"index":0,"delta":{"role":"assistant","content":"answer"},"finish_reason":"stop"}]}
-
-data: [DONE]
-
-`)
+				writeAnswer(w, protocol)
 			}))
 			defer upstream.Close()
 			t.Setenv("OPENAI_API_KEY", "test")
@@ -98,7 +107,7 @@ data: [DONE]
 			defer history.Close()
 			connect := func() (http.Handler, *redis.Client) {
 				t.Helper()
-				cfg, err := serverConfig(ctx)
+				cfg, err := serverConfig(ctx, history)
 				if err != nil {
 					t.Fatal(err)
 				}

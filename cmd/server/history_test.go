@@ -43,7 +43,7 @@ func (sampleAgent) Run(ctx context.Context, in *adk.AgentInput, _ ...adk.AgentRu
 	if message == "weather" {
 		for _, evt := range []einoai.UIEvent{
 			{"type": "ACTIVITY_SNAPSHOT", "messageId": "card", "activityType": "weather_card", "content": map[string]any{"temperature": 20}},
-			{"type": "ACTIVITY_DELTA", "messageId": "card", "activityType": "weather_card", "delta": []any{map[string]any{"op": "replace", "path": "/temperature", "value": 23}}},
+			{"type": "ACTIVITY_DELTA", "messageId": "card", "activityType": "weather_card", "patch": []any{map[string]any{"op": "replace", "path": "/temperature", "value": 23}}},
 			{"type": "STATE_DELTA", "delta": []any{map[string]any{"op": "add", "path": "/city", "value": "上海"}}},
 		} {
 			gen.Send(&adk.AgentEvent{Output: &adk.AgentOutput{CustomizedOutput: evt}})
@@ -223,10 +223,6 @@ data: [DONE]
 	t.Setenv("MODEL_NAME", "test")
 	t.Setenv("OPENAI_PROTOCOL", "chat")
 	t.Setenv("ENABLE_CONFIRM_TOOL", "true")
-	cfg, err := serverConfig(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
 	cache := miniredis.RunT(t)
 	db := redis.NewClient(&redis.Options{Addr: cache.Addr()})
 	defer db.Close()
@@ -235,6 +231,11 @@ data: [DONE]
 		t.Fatal(err)
 	}
 	defer store.Close()
+	cfg, err := serverConfig(t.Context(), store)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	svc := einoai.NewService(db)
 	h := newRouter(svc, withHistory(svc, store, cfg))
 	out := requestThread(t, h, "POST", "/api/agent/run", `{"threadId":"weather","runId":"r","messages":[{"id":"u","role":"user","content":"上海天气"}],"tools":[{"name":"confirm_action","description":"approval","parameters":{"type":"object"}}]}`, 200)

@@ -33,7 +33,12 @@ go run .
 | `REDIS_ADDR`、`REDIS_PASSWORD`、`REDIS_DB` | 默认连接 `127.0.0.1:6379` 的 DB 1 |
 | `RUN_TIMEOUT`、`INTERRUPT_TTL`、`REDIS_TTL` | 分别为 `10m`、`24h`、`1h` |
 
-## 联调
+## Playground 联调
+
+按[前端接入指南](../../docs/frontend.md)打开 `/ai`，在新对话中选择天气、订单、审批、时区、定位、动态报告或通知。订单查询会读取 SQLite 自动创建的 `demo_orders` 表和示例记录 `A1001`。报告为演示进度加入了短暂延时。通知只刷新界面，不删除或修改对话。
+
+浏览器声明 `get_browser_timezone`、`get_browser_location`。Gin 按 [browserTools](demo.go) 放行名称，Eino 通过 [FrontendTools](../../agui/frontend.go) 将调用交回客户端。下面的 curl 只用服务端天气工具，所以可以省略浏览器声明。
+
 
 ```sh
 base=http://127.0.0.1:8080/api/agent
@@ -50,7 +55,7 @@ curl -N "$base/threads/approval"
 
 [tool.go](tool.go) 里的 `get_weather` 返回模拟天气，前端的 `toolRenderers.get_weather` 可以直接使用。`confirm_action` 使用 Eino `tool.Interrupt`，通过 `tool.GetResumeContext[bool]` 收到 `true` 或 `false`，返回 `{"approved":true}` 或 `{"approved":false}`。演示没有真实发布操作。前端在 `RUN_FINISHED.outcome.interrupts` 中取出问题，以 `toolCallId` 匹配卡片，以 `id` 回答问题。请求示例见[人工恢复](../../docs/api.md#人工恢复)。
 
-是否发起工具调用取决于模型。可以执行 `go test -v ./...` 用本地模拟模型验证天气、审批、断线、取消和历史存取，无需模型密钥。
+是否发起工具调用取决于模型。可以执行 `go test -v ./...` 用本地模拟模型验证工具回传、卡片、通知、审批、断线、取消和历史存取，无需模型密钥。
 
 ## 接入已有项目
 

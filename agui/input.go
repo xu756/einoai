@@ -189,13 +189,34 @@ func mediaPart(p types.InputContent) (schema.MessageInputPart, error) {
 // client actions only, never executable server-side Go tools.
 func (in RunAgentInput) Options() ([]adk.AgentRunOption, error) {
 	var opts []adk.AgentRunOption
+	values := map[string]any{}
 	if in.State != nil {
 		b, err := json.Marshal(in.State)
 		if err != nil {
 			return nil, err
 		}
-		opts = append(opts, adk.WithSessionValues(map[string]any{"agui.state": string(b)}))
+		values["agui.state"] = string(b)
 	}
+	infos, err := in.frontendInfos()
+	if err != nil {
+		return nil, err
+	}
+	if len(infos) > 0 {
+		opts = append(opts, adk.WithChatModelOptions([]model.Option{model.WithTools(infos)}))
+		// Store plain JSON so a checkpoint never contains executable client code.
+		b, err := json.Marshal(in.Tools)
+		if err != nil {
+			return nil, err
+		}
+		values[frontendToolsKey] = string(b)
+	}
+	if len(values) > 0 {
+		opts = append(opts, adk.WithSessionValues(values))
+	}
+	return opts, nil
+}
+
+func (in RunAgentInput) frontendInfos() ([]*schema.ToolInfo, error) {
 	var infos []*schema.ToolInfo
 	seen := map[string]bool{}
 	for _, t := range in.Tools {
@@ -212,10 +233,7 @@ func (in RunAgentInput) Options() ([]adk.AgentRunOption, error) {
 		}
 		infos = append(infos, &schema.ToolInfo{Name: t.Name, Desc: t.Description, ParamsOneOf: schema.NewParamsOneOfByJSONSchema(params)})
 	}
-	if len(infos) > 0 {
-		opts = append(opts, adk.WithChatModelOptions([]model.Option{model.WithTools(infos)}))
-	}
-	return opts, nil
+	return infos, nil
 }
 
 // Snapshots provides a baseline for a browser which lost its local model.

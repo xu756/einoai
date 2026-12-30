@@ -31,7 +31,7 @@
 - `runId` 对应 `RunInfo.ExchangeID`，每次新运行和人工恢复都使用唯一值。`RunInfo.RunID` 是服务端内部任务 ID，跨多次人工恢复保持不变，用于检查点和业务关联。
 - 同一个会话只能有一个执行中或等待输入的任务。重试最新的同一 `runId` 可以重读该段输出。运行中带另一个 `runId` 新建任务会返回 409。客户端仍应对有副作用的业务操作做持久化幂等处理。
 - `context` 按用户数据传递。`state` 可在 ADK 会话键 `agui.state` 中读取，其值为 JSON 字符串。`forwardedProps` 供 `Configure` 读取。`parentRunId` 可标识父运行。
-- `tools` 声明前端动作的名称、描述和参数 schema，由模型选项传入。后端工具继续在 Eino 注册。前端传入的工具声明不会自动注册可执行的 Go 工具。由 Agent 决定将哪些调用留给客户端，应避免与服务端工具重名。
+- `tools` 声明前端动作的名称、描述和参数 schema，由模型选项传入。后端工具继续在 Eino 注册。前端传入的工具声明不会自动注册可执行的 Go 工具。Gin 示例按名称过滤声明，通过 `agui.FrontendTools` 中间件让模型选择浏览器工具。详见[前端接入](frontend.md)。
 
 ## SSE 事件
 
@@ -64,7 +64,7 @@ data: {"type":"RUN_FINISHED","threadId":"thread-42","runId":"run-a","outcome":{"
 | `MESSAGES_SNAPSHOT`、`STATE_SNAPSHOT` | 替换对应本地数据，避免把已有消息追加两次 |
 | `TEXT_MESSAGE_START / CONTENT / END` | 按 `messageId` 拼接 `delta` |
 | `TOOL_CALL_START / ARGS / END / RESULT` | 按 `toolCallId` 拼接参数，在调用结束后解析完整 JSON |
-| `ACTIVITY_SNAPSHOT / DELTA` | 按 `messageId` 更新卡片 |
+| `ACTIVITY_SNAPSHOT / DELTA` | 按 `messageId` 建立快照，用 `patch` 更新卡片 |
 | `STEP_STARTED / STEP_FINISHED`、`STATE_DELTA`、`CUSTOM` | 更新步骤、应用 JSON Patch 或处理业务事件 |
 | `RUN_FINISHED` | 检查 `outcome.type`。可能为 `success`、`interrupt`、`cancelled`。有统计时包含本段 `usage` |
 | `RUN_ERROR` | 显示错误并停止等待本段输出 |

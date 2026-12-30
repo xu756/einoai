@@ -56,8 +56,12 @@ func openHistory(path string) (*historyStore, error) {
 	}
 	// Serialize writers and keep an in-memory test database on one connection.
 	conn.SetMaxOpenConns(1)
-	if err = db.AutoMigrate(&threadRow{}, &messageRow{}); err != nil {
+	if err = db.AutoMigrate(&threadRow{}, &messageRow{}, &demoOrder{}); err != nil {
 		conn.Close()
+		return nil, err
+	}
+	if err := db.FirstOrCreate(&demoOrder{ID: "A1001", Item: "机械键盘", Status: "已发货"}, "id = ?", "A1001").Error; err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 	return &historyStore{db: db}, nil

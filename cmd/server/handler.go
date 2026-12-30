@@ -47,12 +47,11 @@ func withHistory(svc einoai.ResumableService, store *historyStore, cfg httpapi.C
 		return rows, err
 	}
 	cfg.Configure = func(r *http.Request, in *agui.RunAgentInput, req *einoai.CreateRunRequest) error {
-		// These tools are implemented by this example's ADK agent. Do not
-		// register a duplicate model declaration from the browser.
-		input := *in
-		input.Tools = slices.DeleteFunc(slices.Clone(in.Tools), func(t types.Tool) bool {
-			return t.Name == "confirm_action" || t.Name == "get_weather"
+		// Filter before the HTTP adapter records eligible pending calls.
+		in.Tools = slices.DeleteFunc(slices.Clone(in.Tools), func(t types.Tool) bool {
+			return !slices.Contains(browserTools, t.Name)
 		})
+		input := *in
 		options, err := input.Options()
 		if err != nil {
 			return err

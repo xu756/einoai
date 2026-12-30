@@ -12,7 +12,7 @@ import (
 	"github.com/cloudwego/eino-ext/components/model/agenticopenai"
 	openaimodel "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 	"github.com/joho/godotenv"
@@ -25,7 +25,12 @@ import (
 
 func main() {
 	_ = godotenv.Load()
-	cfg, err := serverConfig(context.Background())
+	history, err := openHistory(envOr("SQLITE_PATH", "threads.db"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer history.Close()
+	cfg, err := serverConfig(context.Background(), history)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -45,11 +50,6 @@ func main() {
 		einoai.WithInterruptTTL(envDuration("INTERRUPT_TTL", einoai.DefaultInterruptTTL)),
 		einoai.WithRunTimeout(envDuration("RUN_TIMEOUT", einoai.DefaultRunTimeout)),
 	)
-	history, err := openHistory(envOr("SQLITE_PATH", "threads.db"))
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer history.Close()
 	cfg = withHistory(svc, history, cfg)
 	server := &http.Server{
 		Addr:              envOr("HTTP_ADDR", "127.0.0.1:8080"),
@@ -60,33 +60,21 @@ func main() {
 	log.Fatal(server.ListenAndServe())
 }
 
-func serverConfig(ctx context.Context) (httpapi.Config, error) {
+func serverConfig(ctx context.Context, history *historyStore) (httpapi.Config, error) {
 	var cfg httpapi.Config
 	modelName := os.Getenv("MODEL_NAME")
 	key, base := os.Getenv("OPENAI_API_KEY"), os.Getenv("OPENAI_BASE_URL")
-	weather, err := weatherTool()
-	if err != nil {
-		return cfg, err
-	}
-	tools := adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: []tool.BaseTool{weather}}}
 	confirmEnabled := envOr("ENABLE_CONFIRM_TOOL", "true") == "true"
 	cfg.Visibility = agui.Visibility{Tool: func(name string) bool {
-		return name == "get_weather" || (confirmEnabled && name == "confirm_action")
+		return name == "get_weather" || name == "lookup_order" || (confirmEnabled && name == "confirm_action")
 	}}
-	if confirmEnabled {
-		confirm, err := confirmationTool()
-		if err != nil {
-			return cfg, err
-		}
-		tools.ToolsNodeConfig.Tools = append(tools.ToolsNodeConfig.Tools, confirm)
-	}
 	switch protocol := envOr("OPENAI_PROTOCOL", "chat"); protocol {
 	case "chat":
 		model, err := openaimodel.NewChatModel(ctx, &openaimodel.ChatModelConfig{APIKey: key, BaseURL: base, Model: modelName})
 		if err != nil {
 			return cfg, err
 		}
-		cfg.Agent, err = adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{Name: "assistant", Model: model, ToolsConfig: tools})
+		cfg.Agent, err = demoAgent[*schema.Message](ctx, model, history, confirmEnabled)
 		return cfg, err
 	case "responses":
 		store := false
@@ -94,11 +82,25 @@ func serverConfig(ctx context.Context) (httpapi.Config, error) {
 		if err != nil {
 			return cfg, err
 		}
-		cfg.AgenticAgent, err = adk.NewTypedChatModelAgent(ctx, &adk.TypedChatModelAgentConfig[*schema.AgenticMessage]{Name: "assistant", Model: model, ToolsConfig: tools})
+		cfg.AgenticAgent, err = demoAgent[*schema.AgenticMessage](ctx, model, history, confirmEnabled)
 		return cfg, err
 	default:
 		return cfg, fmt.Errorf("unsupported OPENAI_PROTOCOL %q (use chat or responses)", protocol)
 	}
+}
+
+func demoAgent[M adk.MessageType](ctx context.Context, llm model.BaseModel[M], history *historyStore, confirm bool) (*adk.TypedChatModelAgent[M], error) {
+	list, err := demoTools[M](history.db, confirm)
+	if err != nil {
+		return nil, err
+	}
+	return adk.NewTypedChatModelAgent(ctx, &adk.TypedChatModelAgentConfig[M]{
+		Name:        "assistant",
+		Model:       llm,
+		Instruction: demoInstruction,
+		ToolsConfig: adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: list}},
+		Handlers:    []adk.TypedChatModelAgentMiddleware[M]{&agui.FrontendTools[M]{Names: browserTools}},
+	})
 }
 
 func envOr(key string, fallback string) string {

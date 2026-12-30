@@ -1,0 +1,109 @@
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+	"github.com/xu756/einoai"
+)
+
+func TestPlaygroundExamples(t *testing.T) {
+	for _, tc := range []struct {
+		protocol, name, args string
+		expected             []string
+	}{
+		{"chat", "get_browser_timezone", "{}", nil},
+		{"responses", "get_browser_location", "{}", nil},
+		{"chat", "lookup_order", `{"id":"A1001"}`, []string{"机械键盘", "已发货"}},
+		{"chat", "build_report", "{}", []string{"ACTIVITY_SNAPSHOT", "ACTIVITY_DELTA", `"patch":`}},
+		{"responses", "notify_threads", "{}", []string{`"name":"toast"`, `"name":"refresh_threads"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var count atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, _ := io.ReadAll(r.Body)
+				body := string(data)
+				w.Header().Set("Content-Type", "text/event-stream")
+				if count.Add(1) == 1 {
+					for _, name := range []string{"lookup_order", "get_browser_location", "get_browser_timezone"} {
+						if strings.Count(body, `"name":"`+name+`"`) != 1 {
+							t.Errorf("missing or duplicate tool %s: %s", name, body)
+						}
+					}
+					if strings.Contains(body, "blocked_tool") || strings.Contains(body, "shadow") {
+						t.Error("unexpected client declaration", body)
+					}
+					writeToolCall(w, tc.protocol, tc.name, tc.args)
+					return
+				}
+				if tc.expected == nil && (!strings.Contains(body, "call_1") || !strings.Contains(body, "client-result")) {
+					t.Error("missing client result", body)
+				}
+				writeAnswer(w, tc.protocol)
+			}))
+			defer upstream.Close()
+			t.Setenv("OPENAI_PROTOCOL", tc.protocol)
+			t.Setenv("OPENAI_BASE_URL", upstream.URL+"/v1")
+			t.Setenv("OPENAI_API_KEY", "test")
+			t.Setenv("MODEL_NAME", "test")
+			history, err := openHistory(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer history.Close()
+			cfg, err := serverConfig(t.Context(), history)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+			defer db.Close()
+			svc := einoai.NewService(db)
+			router := newRouter(svc, withHistory(svc, history, cfg))
+			const endpoint = "/api/agent/run"
+			first := requestThread(t, router, "POST", endpoint, `{
+    "threadId":"demo","runId":"r1","messages":[{"id":"u","role":"user","content":"demo"}],
+    "tools":[{"name":"get_browser_location","parameters":{"type":"object"}},
+      {"name":"get_browser_timezone","parameters":{"type":"object"}},
+      {"name":"blocked_tool"},{"name":"lookup_order","description":"shadow"}]
+   }`, 200)
+			for _, want := range tc.expected {
+				if !strings.Contains(first, want) {
+					t.Fatal(first)
+				}
+			}
+			if tc.expected == nil {
+				if count.Load() != 1 || !strings.Contains(first, `"pendingToolCallIds":["call_1"]`) || strings.Contains(first, "TOOL_CALL_RESULT") {
+					t.Fatal(first)
+				}
+				previous := requestThread(t, router, "GET", threadBase+"/demo", "", 200)
+				if !strings.Contains(previous, tc.name) || count.Load() != 1 {
+					t.Fatal(previous)
+				}
+				second := requestThread(t, router, "POST", endpoint, `{"threadId":"demo","runId":"r2","messages":[
+       {"id":"u","role":"user","content":"demo"},
+       {"id":"a","role":"assistant","toolCalls":[{"id":"call_1","type":"function","function":{"name":"`+tc.name+`","arguments":"{}"}}]},
+       {"id":"t","role":"tool","toolCallId":"call_1","content":"client-result"}
+    ]}`, 200)
+				if !strings.Contains(second, `"delta":"answer"`) {
+					t.Fatal(second)
+				}
+			}
+			if count.Load() != 2 {
+				t.Fatalf("got %d model calls", count.Load())
+			}
+			detail := requestThread(t, router, "GET", threadBase+"/demo", "", 200)
+			if tc.name == "build_report" && (!strings.Contains(detail, `"percent":100`) || !strings.Contains(detail, `"count":1`)) {
+				t.Fatal(detail)
+			}
+			if strings.Contains(detail, "refresh_threads") {
+				t.Fatal("persisted notification in history", detail)
+			}
+		})
+	}
+}

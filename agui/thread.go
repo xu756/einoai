@@ -120,7 +120,7 @@ func (p *projection) apply(v any) error {
 		if !ok || p.thread.Messages[i].Role != "activity" {
 			return errors.New("missing activity snapshot")
 		}
-		updated, err := patchValue(p.thread.Messages[i].Content, e["delta"])
+		updated, err := patchValue(p.thread.Messages[i].Content, e["patch"])
 		if err != nil {
 			return err
 		}

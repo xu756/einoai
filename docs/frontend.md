@@ -1,96 +1,34 @@
-# 接入 @xu756/ai
+# 在 Playground 体验 AG-UI
 
-以 [playground 的配置](https://github.com/xu756/ui/blob/main/apps/playground/src/lib/ai-chat-config.ts) 和 [现有渲染组件](https://github.com/xu756/ui/blob/main/apps/playground/src/components/generative-ui.tsx) 为例。五个请求的地址和方法可以直接沿用。下文是前端修改建议，示例后端不提供模型列表、重命名、上传、分享或导出接口。
+按 [Gin 示例](../cmd/server/README.md) 启动服务。在 [ui](https://github.com/xu756/ui) 仓库根目录运行 `bun install --frozen-lockfile`、`bun run build:packages` 和 `bun run dev`，打开 [完整对话页](http://localhost:3000/ai)。开发代理默认连接 `http://localhost:8080`。可在 `apps/playground/.env` 里用 `VITE_API_PROXY_TARGET` 指定后端。
 
-## 两类业务组件
+新建对话后任选一张起始卡片。卡片会发送示例提示词，是否调用工具由所选模型决定。请使用支持工具调用的模型。
 
-| 场景 | 后端发什么 | 前端如何处理 |
+| 起始卡片 | Eino 与 Gin | 前端 |
 | --- | --- | --- |
-| 服务端查询后展示结果 | `get_weather` 的 `TOOL_CALL_START / ARGS / END / RESULT` | 保留 `toolRenderers.get_weather`。从 `input` 读取城市，从 `output` 读取结果 |
-| 业务卡片和进度 | `ACTIVITY_SNAPSHOT` 和同一 `messageId` 的 `ACTIVITY_DELTA` | 保留 `activityRenderers.weather_card`，以 `content` 渲染 |
-| Eino 暂停，用户决定后继续 | `RUN_FINISHED.outcome.type === 'interrupt'` | 按 `interrupt.toolCallId` 关联工具卡片，用 `resume[]` 回答每个 `interrupt.id` |
-| 真正在浏览器执行的工具 | 成功结束且 `outcome.pendingToolCallIds` 中有对应调用 | 使用现有 `respondTool` 将 `role: 'tool'` 的消息放入下一次请求 |
+| 天气卡片 | `get_weather` 返回模拟天气 | `toolRenderers.get_weather` 显示温度、湿度和风速 |
+| 订单查询 | `lookup_order` 按订单号查 SQLite，默认有 `A1001` | `toolRenderers.lookup_order` 展示商品和状态 |
+| 人工确认 | `confirm_action` 中断，检查点保存在 Redis | `inlineInterruptTools` 关联审批卡片，用 `resume` 提交布尔值 |
+| 浏览器时区 | 模型选择 `get_browser_timezone` | `frontendTools` 的 `handler` 读取 IANA 时区并回传 |
+| 浏览器定位 | 模型选择 `get_browser_location` | 用户点击后才请求权限，卡片调用 `respondTool` |
+| 动态报告 | `build_report` 统计订单并发送 Activity 快照和增量 | `activityRenderers.report_progress` 在同一张卡片更新进度 |
+| 通知与刷新 | `notify_threads` 依次发送两个 CUSTOM 事件 | `onCustomEvent` 弹出通知并调用 `refreshThreads` |
+| 断线续读 | 服务端继续运行，保留事件和历史 | 刷新后按 `threadId` 加载已有结果或继续读流 |
 
-Gin 示例的天气工具返回模拟数据，字段有 `city`、`temperature`、`condition`、`humidity`、`wind`。直接使用现有天气工具渲染器即可。换成自有业务组件时，由后端选择公开哪些结构化字段，前端把稳定的工具名或 `activityType` 映射到本地 React 组件。只需展示查询结果时，任选工具卡片或 Activity 卡片，避免重复渲染。
+前端入口见 [配置](https://github.com/xu756/ui/blob/main/apps/playground/src/lib/ai-chat-config.ts)、[天气与审批](https://github.com/xu756/ui/blob/main/apps/playground/src/components/generative-ui.tsx) 和 [订单、浏览器工具与进度](https://github.com/xu756/ui/blob/main/apps/playground/src/components/agent-examples.tsx)。服务端见 [tool.go](../cmd/server/tool.go) 和 [demo.go](../cmd/server/demo.go)。
 
-## Eino 人工确认
+## 浏览器工具需要两端各写一遍吗？
 
-示例把 `confirm_action` 注册为 Eino 服务端工具，等待用户决定时写 Redis 检查点。保留 `toolRenderers.confirm_action`，从 `frontendTools` 移除同名声明。按钮暂时禁用，直到收到 `RUN_FINISHED` 的待回答问题。用户的同意和拒绝都需要恢复 Agent。
+参数 schema、描述和实现只写在前端。AG-UI 的 `RunAgentInput.tools` 传递声明，函数留在浏览器里。示例后端的 `browserTools` 只列允许的名称。添加新能力时，在前端配置 `frontendTools`，在后端允许该名称，避免与 Go 工具重名。
 
-### 1. 扩展消息类型和状态
+1. [Gin 配置](../cmd/server/handler.go) 过滤客户端声明，再用 `in.Options()` 更新运行选项。不要把浏览器的声明、消息或工具结果当作权限凭据。
+2. [Eino 中间件](../agui/frontend.go) 在模型调用前合并本地和浏览器工具。模型选择浏览器工具时，保留原始调用事件并结束当前模型步骤，交给客户端执行。示例要求模型把服务端工具和浏览器工具分步调用，同一步混用会报错。
+3. 客户端收到 `RUN_FINISHED.outcome.pendingToolCallIds`，按 `toolCallId` 回填 `role: "tool"` 消息，以同一 `threadId`、新的 `runId` 再次 POST。GET 恢复历史不会自动执行工具。尚未回传的时区和定位可以在卡片上手动完成。
 
-在 [types.ts](https://github.com/xu756/ui/blob/main/packages/ai/src/types.ts) 的 `AgUiRunAgentInput` 增加 `resume?: ResumeEntry[]`，给 `RUN_FINISHED` 分支增加 `outcome?: RunFinishedOutcome`。可复用 `@ag-ui/core` 1.0 的类型。工具渲染上下文增加当前问题和提交答复的方法。
+定位需要浏览器允许访问，开发时建议使用 localhost 或 HTTPS。点击分享后，经纬度保留两位小数，发送给后端和模型，随消息存储。选择不分享或无法定位时只提交 `denied` 或 `unavailable` 状态。生产环境请按业务需求限制采集、访问和保留时间。
 
-```ts
-import type { Interrupt, ResumeEntry, RunFinishedOutcome } from '@ag-ui/core'
+## 如何选择审批和通知
 
-type ApprovalProps = {
-  interrupt?: Interrupt
-  resolveInterrupt: (id: string, answer: unknown) => Promise<void>
-}
-```
-
-在 [use-ai-chat.ts](https://github.com/xu756/ui/blob/main/packages/ai/src/use-ai-chat.ts) 消费事件的循环里处理结束事件。普通发送和刷新续读都会经过这个循环。切换线程时清除旧线程的待答状态。若一次出现多个问题，先在前端收集每项答复，再合并提交。
-
-```ts
-if (event.type === 'RUN_FINISHED') {
-  const outcome = event.outcome
-  setPendingInterrupts(outcome?.type === 'interrupt' ? outcome.interrupts : [])
-}
-```
-
-`RUN_FINISHED` 为中断时不要启动普通前端工具的自动执行逻辑。对每张工具卡片，使用 `pendingInterrupts.find(i => i.toolCallId === toolCallId)`。没有 `toolCallId` 的问题可以在输入框上方统一展示。表单类型从 `responseSchema` 获取。
-
-### 2. 复用 stream 发送回答
-
-在现有 hook 内复用 `buildStreamRequestParams`、`config.stream` 和 `consumeStream`。下面的 `base` 为当前完整的请求参数，包含累计消息、工具、上下文和最新状态。调用方在点击时构建它，为本次请求传入新的 AbortSignal，并复用现有的 loading、错误和取消逻辑。
-
-```ts
-import type { AIChatStreamRequestParams } from '@xu756/ai'
-import type { Interrupt, ResumeEntry } from '@ag-ui/core'
-
-function buildResume(
-  base: AIChatStreamRequestParams,
-  pending: Interrupt[],
-  answers: Map<string, unknown>,
-): AIChatStreamRequestParams {
-  if (pending.length === 0) throw new Error('当前没有待回答的问题')
-  const resume: ResumeEntry[] = pending.map(item => {
-    if (!answers.has(item.id)) throw new Error('请先回答所有问题')
-    return { interruptId: item.id, status: 'resolved', payload: answers.get(item.id) }
-  })
-  const runId = crypto.randomUUID()
-  return {
-    ...base,
-    runId,
-    runAgentInput: { ...base.runAgentInput, runId, resume },
-  }
-}
-```
-
-```ts
-const next = buildResume(base, pendingInterrupts, answers)
-const stream = await configRef.current.stream(next)
-await consumeStream(stream, next.threadId, controller)
-```
-
-`base.threadId` 保持不变。一次提交生成一个新 `runId`，网络重试复用同一个请求。提交失败时保留问题和已选答案。标准客户端也可以直接使用 `HttpAgent.pendingInterrupts` 和 `agent.runAgent({ runId, resume })`，参见[可运行的 SDK 测试](../integration/sdk/roundtrip.mjs)。
-
-### 3. 修改审批卡片的按钮行为
-
-在 `ApprovalCard` 中将当前的 `respondTool({approved, ...})` 改为交给 `resolveInterrupt`，它负责收集答案并调用上面的流程。
-
-```tsx
-<Button disabled={!interrupt || submitting}
-  onClick={() => interrupt && resolveInterrupt(interrupt.id, true)}>
-  批准
-</Button>
-<Button disabled={!interrupt || submitting}
-  onClick={() => interrupt && resolveInterrupt(interrupt.id, false)}>
-  拒绝
-</Button>
-```
-
-`payload` 由 `responseSchema` 决定。示例要求布尔值。`false` 表示拒绝并继续执行，`status: 'cancelled'` 且省略 `payload` 表示放弃本次等待。服务端执行回来后会发送 `TOOL_CALL_RESULT`，其内容为 `{"approved":true}` 或 `{"approved":false}`。前端用真实结果更新卡片。不要在收到服务端结果前伪造一条成功的工具消息。
-
-[AG-UI 中断与恢复](https://docs.ag-ui.com/spec/1.0/basic/patterns/interrupt-resume) · [接口示例](api.md)
+- 如果服务端必须等人批准才能继续，在 Eino 工具中使用 `tool.Interrupt`。审批卡片以 `toolCallId` 关联问题，以 `interrupt.id` 和 `resume` 提交决定，拒绝也要明确回传 `false`。由后端校验操作者及目标资源。示例只演示决定，不执行发布。详见[人工恢复](api.md#人工恢复)。
+- 需要在历史中看到最终状态时，使用 `ACTIVITY_SNAPSHOT.content` 和同一 `messageId` 的 `ACTIVITY_DELTA.patch`。SDK 和 SQLite 投影都会合并 JSON Patch。`STATE_DELTA` 使用 `delta` 字段。
+- 一次性副作用使用 `CUSTOM`。示例只在主动运行时处理 `toast` 与 `refresh_threads`，整个 GET 续读流都会忽略这两种通知，避免重复触发。若需要断线期间的通知也可靠送达，请使用业务事件 ID 去重。
