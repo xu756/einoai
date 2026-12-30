@@ -29,7 +29,7 @@ go run .
 | `SQLITE_PATH` | `threads.db`，相对当前工作目录，首次启动自动建表 |
 | `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`MODEL_NAME` | 上游模型密钥、API 基址和模型名 |
 | `OPENAI_PROTOCOL` | `chat` 或 `responses`，仅影响 Eino 模型适配器 |
-| `ENABLE_CONFIRM_TOOL` | `true`，启用 `confirm_action` 人工审批工具 |
+| `ENABLE_CONFIRM_TOOL` | `true`，启用 `confirm_action` 和任务创建、删除工具 |
 | `REDIS_ADDR`、`REDIS_PASSWORD`、`REDIS_DB` | 默认连接 `127.0.0.1:6379` 的 DB 1 |
 | `RUN_TIMEOUT`、`INTERRUPT_TTL`、`REDIS_TTL` | 分别为 `10m`、`24h`、`1h` |
 
@@ -41,8 +41,9 @@ go run .
 | --- | --- | --- |
 | 查看订单和任务 | `lookup_order`、`list_tasks` | 直接查询，可按订单号过滤 |
 | 选择方案 | `ask_user` | 单选或自填，返回字符串，不修改数据库 |
-| 新建任务 | `confirm_action`，参数含 `action: "create_task"`、`orderId`、`title` | 核实订单，批准后返回任务编号 |
-| 删除任务 | `confirm_action`，参数含 `action: "delete_task"`、`taskId` | 查出待删行并展示，批准后仅删除核对过的记录 |
+| 普通确认 | `confirm_action` | 只返回决定，无数据库操作 |
+| 新建任务 | `create_task`，参数为 `orderId`、`title` | 核实订单，批准后返回任务编号 |
+| 删除任务 | `delete_task`，参数为 `taskId` | 查出待删行并展示，批准后仅删除核对过的记录 |
 
 [任务实现](tasks.go) 使用 GORM 自动创建 `follow_up_tasks`。同一对话、订单、标题的任务不会重复创建。任务数据与对话历史分开，清空聊天不删除任务，使用相同 `threadId` 可再次查询。历史查询卡片是快照，操作后可重新查询。此例不联系外部物流。生产环境请使用登录用户或租户隔离数据，`threadId` 仅表示对话范围。
 
@@ -68,7 +69,7 @@ curl -N "$base/run" -H 'Content-Type: application/json' \
 curl -N "$base/threads/approval"
 ```
 
-[tool.go](tool.go) 里的 `get_weather` 返回模拟天气，前端的 `toolRenderers.get_weather` 可以直接使用。`confirm_action` 使用 Eino `tool.StatefulInterrupt`，通过 `tool.GetResumeContext[bool]` 收到 `true` 或 `false`，普通确认返回 `{"approved":true}` 或 `{"approved":false}`，任务操作还会返回执行结果。演示没有真实发布操作。前端在 `RUN_FINISHED.outcome.interrupts` 中取出问题，以 `toolCallId` 匹配卡片，以 `id` 回答问题。请求示例见[人工恢复](../../docs/api.md#人工恢复)。
+[demo.go](demo.go) 直接注册根包的 `einoai.AskUserTool()` 和 `einoai.ConfirmActionTool()`。两个交互组件只在等待答复时显示，点击提交后立即消失，重放历史也不会出现旧按钮。业务工具在 [tasks.go](tasks.go) 里调用 `einoai.Confirm` 绑定核验过的操作和记录，创建或删除前无需再单独调用 `confirm_action`。请求示例见[人工恢复](../../docs/api.md#人工恢复)。
 
 是否发起工具调用取决于模型。可以执行 `go test -v ./...` 用本地模拟模型验证工具回传、卡片、通知、审批、断线、取消和历史存取，无需模型密钥。
 

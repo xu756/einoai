@@ -8,24 +8,11 @@ import (
 	"slices"
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
-	"github.com/cloudwego/eino/schema"
 	"github.com/xu756/einoai"
 )
 
-// Prompt is optional user-facing interrupt info. Keep private data in
-// adk.StatefulInterrupt's state argument, never in the prompt.
-type Prompt struct {
-	Reason         string         `json:"reason"`
-	Message        string         `json:"message"`
-	ResponseSchema map[string]any `json:"responseSchema,omitempty"`
-	ToolCallID     string         `json:"toolCallId,omitempty"`
-}
-
-func init() { schema.RegisterName[Prompt]("einoai.agui.Prompt") }
-
-// Arbitrarily nested JSON Schemas can contain values not registered in gob.
-func (p Prompt) GobEncode() ([]byte, error)  { return json.Marshal(p) }
-func (p *Prompt) GobDecode(raw []byte) error { return json.Unmarshal(raw, p) }
+// Prompt describes the public part of an Eino interrupt.
+type Prompt = einoai.InteractionPrompt
 
 // Number targets in stable order without exposing internal ADK addresses.
 func interrupts(p einoai.Interrupt) ([]types.Interrupt, map[string]string) {

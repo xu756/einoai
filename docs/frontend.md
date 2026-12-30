@@ -6,19 +6,19 @@
 
 | 起始卡片 | Eino 与 Gin | 前端 |
 | --- | --- | --- |
-| 跟进订单 A1001 | 查单后由 `ask_user` 收集意向，`confirm_action` 等待批准 | 选择事项，再确认创建 |
+| 跟进订单 A1001 | 查单后由 `ask_user` 收集意向，`create_task` 内部请求批准 | 选择事项，再确认创建 |
 | 查看跟进任务 | `list_tasks` 查询当前对话中的记录 | 从任务列表申请删除，再核对内容并确认 |
 | 选择跟进方案 | `ask_user` 只收集答案，允许填写其他内容 | `resume` 提交字符串或取消运行 |
 | 天气卡片 | `get_weather` 返回模拟天气 | `toolRenderers.get_weather` 显示温度、湿度和风速 |
 | 订单查询 | `lookup_order` 按订单号查 SQLite，默认有 `A1001` | `toolRenderers.lookup_order` 展示商品和状态 |
-| 人工确认 | `confirm_action` 中断，检查点保存在 Redis | `inlineInterruptTools` 关联审批卡片，用 `resume` 提交布尔值 |
+| 人工确认 | `confirm_action` 中断，检查点保存在 Redis | 包内置确认组件，用 `resume` 提交布尔值 |
 | 浏览器时区 | 模型选择 `get_browser_timezone` | `frontendTools` 的 `handler` 读取 IANA 时区并回传 |
 | 浏览器定位 | 模型选择 `get_browser_location` | 用户点击后才请求权限，卡片调用 `respondTool` |
 | 动态报告 | `build_report` 统计订单并发送 Activity 快照和增量 | `activityRenderers.report_progress` 在同一张卡片更新进度 |
 | 通知与刷新 | `notify_threads` 依次发送两个 CUSTOM 事件 | `onCustomEvent` 弹出通知并调用 `refreshThreads` |
 | 断线续读 | 服务端继续运行，保留事件和历史 | 刷新后按 `threadId` 加载已有结果或继续读流 |
 
-前端入口见 [配置](https://github.com/xu756/ui/blob/main/apps/playground/src/lib/ai-chat-config.ts)、[任务、选择与审批](https://github.com/xu756/ui/blob/main/apps/playground/src/components/interaction-tools.tsx)、[天气](https://github.com/xu756/ui/blob/main/apps/playground/src/components/generative-ui.tsx) 和 [订单、浏览器工具与进度](https://github.com/xu756/ui/blob/main/apps/playground/src/components/agent-examples.tsx)。服务端见 [tool.go](../cmd/server/tool.go) 、[任务工具](../cmd/server/tasks.go) 和 [demo.go](../cmd/server/demo.go)。
+前端入口见 [配置](https://github.com/xu756/ui/blob/main/apps/playground/src/lib/ai-chat-config.ts)、[任务列表](https://github.com/xu756/ui/blob/main/apps/playground/src/components/task-list.tsx)、[内置交互表单](https://github.com/xu756/ui/blob/main/packages/ai/src/elements/interrupt.tsx)、[天气](https://github.com/xu756/ui/blob/main/apps/playground/src/components/generative-ui.tsx) 和 [订单、浏览器工具与进度](https://github.com/xu756/ui/blob/main/apps/playground/src/components/agent-examples.tsx)。服务端见 [公共工具](../interaction.go)、[任务工具](../cmd/server/tasks.go) 和 [demo.go](../cmd/server/demo.go)。
 
 ## 浏览器工具需要两端各写一遍吗？
 
@@ -32,6 +32,7 @@
 
 ## 如何选择审批和通知
 
-- 如果服务端必须等人批准才能继续，在 Eino 工具中使用 `tool.Interrupt`。审批卡片以 `toolCallId` 关联问题，以 `interrupt.id` 和 `resume` 提交决定，拒绝也要明确回传 `false`。由后端校验操作者及目标资源。任务操作使用 `tool.StatefulInterrupt` 保存已核验的操作和目标，批准后在服务端直接执行，普通确认只收集决定。详见[人工恢复](api.md#人工恢复)。
+- 注册 `einoai.AskUserTool()` 和 `einoai.ConfirmActionTool()` 后，前端无需重复注册这两个工具。`ask_user` 将选项和说明写入 `responseSchema.anyOf`，固定选项同时用 `enum` 限制答复。`confirm_action` 只询问用户并返回决定。两个组件都只在等待回答时显示，点击后立即隐藏。提交前失败可重试，服务端已开始继续运行后不会再显示旧操作入口。
+- 业务工具通过 `einoai.Confirm(ctx, message, state)` 请求明确批准。使用 `interrupt.id` 和 `resume` 传递布尔值。拒绝时提交 `false`。私有目标保存在服务端检查点，实际写操作由业务方校验并执行。详见[人工恢复](api.md#人工恢复)。
 - 需要在历史中看到最终状态时，使用 `ACTIVITY_SNAPSHOT.content` 和同一 `messageId` 的 `ACTIVITY_DELTA.patch`。SDK 和 SQLite 投影都会合并 JSON Patch。`STATE_DELTA` 使用 `delta` 字段。
 - 一次性副作用使用 `CUSTOM`。示例只在主动运行时处理 `toast` 与 `refresh_threads`，整个 GET 续读流都会忽略这两种通知，避免重复触发。若需要断线期间的通知也可靠送达，请使用业务事件 ID 去重。

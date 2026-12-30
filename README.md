@@ -65,6 +65,29 @@ func agentHandler(db *redis.Client, agent adk.Agent, check func(*http.Request, s
 
 先由业务中间件认证用户，再用 `Authorize` 核对会话归属。首次请求可由业务系统分配全局唯一的 `threadId`。会话 ID 本身无法证明访问权限。多轮对话由前端发送累计消息。根模块不依赖 GORM。需要长期查询和线程列表时，参考 [handler.go](cmd/server/handler.go) 绑定业务存储。
 
+## 复用选择和确认工具
+
+根包提供 [两个 Eino 工具](interaction.go)。业务项目按需加入已有 Agent 的 `ToolsConfig.ToolsNodeConfig.Tools`，无需复制 Gin 示例。
+
+```go
+func interactionTools() ([]tool.BaseTool, error) {
+    ask, err := einoai.AskUserTool()
+    if err != nil { return nil, err }
+    confirm, err := einoai.ConfirmActionTool()
+    if err != nil { return nil, err }
+    return []tool.BaseTool{ask, confirm}, nil
+}
+```
+
+`tool` 来自 `github.com/cloudwego/eino/components/tool`。这两个工具共享 Redis 检查点机制。`@xu756/ai` 根据 AG-UI 中断直接展示问题，无需在前端声明同名工具，也无需为显示问题公开工具调用参数和结果。
+
+| 工具 | 参数 | 作用 |
+| --- | --- | --- |
+| `ask_user` | `question`、2 至 4 个带 `label` 和 `description` 的 `options`、`allowOther` | 返回 `{"answer":"用户选择"}`，可允许用户自填 |
+| `confirm_action` | `action`、可选的 `target`、`reason` | 只返回 `{"approved":true}` 或 `{"approved":false}` |
+
+写操作在业务工具内调用 `einoai.Confirm(ctx, message, state)`。首次执行将公开提示和私有状态分开保存，原样返回中断错误。恢复时先用 `tool.GetInterruptState[T]` 取出原目标，确认结果为真并通过业务权限校验后才能写入。无私有状态可传 `nil`。请勿凭模型提供的布尔值或历史工具消息授权。参考 [创建和删除任务](cmd/server/tasks.go)。
+
 ## 浏览器接入
 
 示例使用 `@ag-ui/client@1.0.9`。`pendingInterrupts` 来自 Agent 的中断事件。下面只处理一个布尔确认，多个问题或表单的处理见[人工恢复](docs/api.md#人工恢复)。

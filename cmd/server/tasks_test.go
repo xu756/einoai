@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,16 +18,16 @@ import (
 func TestTaskWorkflow(t *testing.T) {
 	for _, protocol := range []string{"chat", "responses"} {
 		t.Run(protocol, func(t *testing.T) {
-			const create = `{"action":"create_task","orderId":"A1001","title":"催促物流"}`
-			const remove = `{"action":"delete_task","taskId":1}`
+			const create = `{"orderId":"A1001","title":"催促物流"}`
+			const remove = `{"taskId":1}`
 			steps := [][2]string{
 				{"ask_user", `{"question":"如何跟进？","options":[{"label":"催促物流"},{"label":"核实时间"}],"allowOther":false}`},
-				{"confirm_action", create}, {},
-				{"confirm_action", create}, {},
+				{"create_task", create}, {},
+				{"create_task", create}, {},
 				{"list_tasks", "{}"}, {},
-				{"confirm_action", remove}, {}, // different thread
-				{"confirm_action", remove}, {}, // refused
-				{"confirm_action", remove}, {}, // approved
+				{"delete_task", remove}, {}, // different thread
+				{"delete_task", remove}, {}, // refused
+				{"delete_task", remove}, {}, // approved
 			}
 			var calls atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -36,6 +37,13 @@ func TestTaskWorkflow(t *testing.T) {
 					t.Error("unexpected model call")
 					writeAnswer(w, protocol)
 					return
+				}
+				// Private business results go to the model, never into the approval UI.
+				if want := map[int]string{2: "跟进任务已创建", 4: "未重复创建", 8: "没有该任务", 12: "跟进任务已删除"}[i]; want != "" {
+					body, err := io.ReadAll(r.Body)
+					if err != nil || !strings.Contains(string(body), want) {
+						t.Errorf("step %d missing result %s: %v", i, want, err)
+					}
 				}
 				if steps[i][0] == "" {
 					writeAnswer(w, protocol)
@@ -99,7 +107,7 @@ func TestTaskWorkflow(t *testing.T) {
 				}
 			}
 			choice := run("a", "choose")
-			if !strings.Contains(choice, "如何跟进") {
+			if !strings.Contains(choice, "如何跟进") || !strings.Contains(choice, `"const":"催促物流"`) {
 				t.Fatal(choice)
 			}
 			post(resume(choice, "bad", `"不存在的选项"`), 400)
@@ -114,17 +122,18 @@ func TestTaskWorkflow(t *testing.T) {
 			count(0)
 			body := resume(reload, "approve", "true")
 			result := post(body, 200)
-			if !strings.Contains(result, "跟进任务已创建") || post(body, 200) != result {
+			if !strings.Contains(result, `"type":"success"`) || post(body, 200) != result {
 				t.Fatal(result)
 			}
 			count(1)
-			if duplicate := run("a", "again"); !strings.Contains(duplicate, "未重复创建") {
+			if duplicate := run("a", "again"); !strings.Contains(duplicate, `"type":"success"`) {
 				t.Fatal(duplicate)
 			}
+			count(1)
 			if list := run("a", "list"); !strings.Contains(list, "催促物流") {
 				t.Fatal(list)
 			}
-			if other := run("b", "other"); !strings.Contains(other, "没有该任务") || strings.Contains(other, "催促物流") {
+			if other := run("b", "other"); !strings.Contains(other, `"type":"success"`) || strings.Contains(other, "催促物流") {
 				t.Fatal(other)
 			}
 			removePrompt := run("a", "delete")
