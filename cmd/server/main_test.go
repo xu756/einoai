@@ -13,13 +13,11 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/cloudwego/eino/schema"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/redis/go-redis/v9"
 	"github.com/xu756/einoai"
-	"github.com/xu756/einoai/httpapi"
 )
 
 // Exercise both real Eino model adapters and the official OpenAI client with
@@ -88,7 +86,7 @@ func TestSDKRoundTrip(t *testing.T) {
 			defer db.Close()
 			// The HTTP default must override the model adapter's original default.
 			cfg.Model = "fallback"
-			server := httptest.NewServer(httpapi.New(einoai.NewService(db), cfg))
+			server := httptest.NewServer(newRouter(einoai.NewService(db), cfg))
 			defer server.Close()
 			client := openai.NewClient(option.WithAPIKey("test"), option.WithBaseURL(server.URL+"/api/v1"), option.WithMaxRetries(0))
 			// One configured Eino model serves all three endpoints. Even the UI
@@ -271,11 +269,53 @@ data: [DONE]
 			db := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
 			defer db.Close()
 			svc := einoai.NewService(db, einoai.WithRunTimeout(6*time.Second))
-			run, err := svc.CreateRun(ctx, einoai.CreateRunRequest{SessionID: "s", Agent: cfg.Agent, AgenticAgent: cfg.AgenticAgent, Messages: []*schema.Message{schema.UserMessage("please confirm")}})
-			if err != nil {
-				t.Fatal(err)
+			router := newRouter(svc, cfg)
+			request := func(method, path, body string, want int) *httptest.ResponseRecorder {
+				t.Helper()
+				req := httptest.NewRequestWithContext(ctx, method, "/api"+path, strings.NewReader(body))
+				req.Header.Set("X-Session-ID", "s")
+				req.Header.Set("Content-Type", "application/json")
+				if method == "POST" && body == "" {
+					req.Header.Set("Accept", "text/event-stream")
+				}
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, req)
+				if w.Code != want {
+					t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body)
+				}
+				return w
 			}
-			events, err := svc.SubscribeEvents(ctx, einoai.SubscribeRequest{SessionID: "s", RunID: run.RunID})
+			start := request("POST", "/v1/responses", `{"input":"please confirm"}`, 409)
+			runID := start.Header().Get("X-Run-ID")
+			if runID == "" || start.Header().Get("X-Session-ID") != "s" || !strings.Contains(start.Body.String(), "run_interrupted") {
+				t.Fatal(start.Header(), start.Body)
+			}
+			var current struct {
+				Run *einoai.RunInfo `json:"run"`
+			}
+			status := request("GET", "/sessions/s", "", 200)
+			if json.Unmarshal(status.Body.Bytes(), &current) != nil || current.Run == nil || current.Run.RunID != runID || current.Run.Interrupt == nil {
+				t.Fatal(status.Body)
+			}
+			pause := current.Run.Interrupt
+			answer := einoai.ResumeRequest{InterruptID: pause.ID, Targets: map[string]any{}}
+			for id, prompt := range pause.Targets {
+				if prompt != "Continue?" {
+					t.Fatal(prompt)
+				}
+				answer.Targets[id] = true
+			}
+			data, err := json.Marshal(answer)
+			if err != nil || len(answer.Targets) != 1 {
+				t.Fatal(err, answer)
+			}
+			request("POST", "/sessions/s", string(data), 202)
+			replay := request("POST", "/v1/responses", "", 200)
+			if !replay.Flushed || replay.Header().Get("X-Run-ID") != runID || !strings.Contains(replay.Body.String(), "event: response.completed") || !strings.Contains(replay.Body.String(), "answer") {
+				t.Fatal(replay.Header(), replay.Body)
+			}
+			// The same ADK execution must retain the actual server-side tool history.
+			events, err := svc.SubscribeEvents(ctx, einoai.SubscribeRequest{SessionID: "s", RunID: runID})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -292,13 +332,9 @@ data: [DONE]
 						t.Fatal("unexpected second interrupt")
 					}
 					paused = true
-					pause, _ := einoai.DecodeEventData[einoai.Interrupt](ev)
-					targets := map[string]any{}
-					for id := range pause.Targets {
-						targets[id] = true
-					}
-					if err := svc.ResumeRun(ctx, "s", run.RunID, einoai.ResumeRequest{InterruptID: pause.ID, Targets: targets}); err != nil {
-						t.Fatal(err)
+					got, ok := einoai.DecodeEventData[einoai.Interrupt](ev)
+					if !ok || got.ID != pause.ID {
+						t.Fatal(ev.Data)
 					}
 				case einoai.EventToolResult:
 					toolResult = true
@@ -312,6 +348,8 @@ data: [DONE]
 					if !paused || !toolResult || calls.Load() != 2 || len(d.Output) != 3 || d.Output[2].Content != "answer" {
 						t.Fatalf("paused=%t tool result=%t calls=%d output=%v", paused, toolResult, calls.Load(), d.Output)
 					}
+					request("DELETE", "/sessions/s", "", 202)
+					request("POST", "/v1/responses", "", 404)
 					return
 				}
 			}

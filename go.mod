@@ -8,7 +8,6 @@ require (
 	github.com/cloudwego/eino-ext/components/model/agenticopenai v0.2.5
 	github.com/cloudwego/eino-ext/components/model/openai v0.1.13
 	github.com/eino-contrib/jsonschema v1.0.3
-	github.com/joho/godotenv v1.5.1
 	github.com/openai/openai-go/v3 v3.44.0
 	github.com/redis/go-redis/v9 v9.20.0
 )

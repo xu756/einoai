@@ -47,7 +47,7 @@ func Handler(db *redis.Client, agent adk.Agent) http.Handler {
 
 接入时只需交给包一个 Agent。以 Responses 客户端为例，HTTP 层将 `input` 和 `instructions` 转成 Eino 消息，将采样、函数定义和结构化输出转成模型选项。ADK Runner 执行后，HTTP 层把 Eino 事件编码为 Response 对象或具名 SSE 事件。同一个 Agent 也接收 Chat Completions 和 useChat 请求。详见[接入示例](docs/api.md)。
 
-返回值是标准 `http.Handler`。可以直接挂到 `http.ServeMux`，也可以用 `gin.WrapH` 接入 Gin。使用 Eino 新的 typed agent 时，把 `Agent` 换成 `AgenticAgent`。两者只填一个。请求的 `model` 优先，省略时采用 `Config.Model`。两者都会作为 Eino 模型选项传入。都为空时使用 Agent 自身配置，响应不会猜测模型名。
+返回值是标准 `http.Handler`。可以直接挂到 `http.ServeMux`，也可以用 `gin.WrapH` 接入 Gin。已有 Gin 项目可直接参考 [路由分组示例](cmd/server/router.go) 和 [接入步骤](cmd/server/README.md)。使用 Eino 新的 typed agent 时，把 `Agent` 换成 `AgenticAgent`。两者只填一个。请求的 `model` 优先，省略时采用 `Config.Model`。两者都会作为 Eino 模型选项传入。都为空时使用 Agent 自身配置，响应不会猜测模型名。
 
 ### 对接主项目的数据库
 
@@ -76,14 +76,15 @@ Authorize: func(r *http.Request, sessionID string) error {
 
 `Configure` 仅在创建时运行，适合限制模型和绑定业务回调。它返回的校验错误对客户端可见。`X-Session-ID` 和 `X-Run-ID` 是定位信息，不能代替鉴权。请求体默认上限为 16 MiB，包含图片等内联数据。可用 `Config.MaxBodyBytes` 调整。
 
-## 本地运行
+## 运行 Gin 示例
 
-在仓库根目录执行，先准备 Redis 和自己的模型配置。
+[cmd/server](cmd/server/README.md) 拥有独立的 `go.mod` 和 `go.sum`，通过 `replace` 使用仓库中的主模块。Gin 和 godotenv 仅供示例使用。准备好 Redis 后，从仓库根目录执行以下命令。
 
 ```sh
-cp cmd/server/.env.example .env
+cd cmd/server
+cp .env.example .env
 # 编辑 .env，填写 OPENAI_API_KEY、OPENAI_BASE_URL、MODEL_NAME 以及 Redis 连接信息
-go run ./cmd/server
+go run .
 ```
 
 `OPENAI_PROTOCOL` 只选择示例服务中 Eino 连接模型的方式。三个客户端入口始终同时可用。已经有 Agent 的项目可以直接使用上面的 Go 示例，无需设置这些示例环境变量。
@@ -133,10 +134,16 @@ defer events.Close()
 
 ## 验证
 
+主模块和 Gin 示例分别测试。以下命令在仓库根目录执行。
+
 ```sh
 go test ./...
 go test -race ./...
 go vet ./...
+
+go -C cmd/server test ./...
+go -C cmd/server test -race ./...
+go -C cmd/server vet ./...
 ```
 
 默认测试使用 miniredis、真实 Eino Agent、OpenAI Go SDK 及本地模拟的模型 HTTP 服务，不需要外部 API 密钥。还可以针对独立的本地测试 Redis 验证长时间暂停、会话独占和跨实例恢复。

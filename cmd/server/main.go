@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -44,19 +43,17 @@ func main() {
 		einoai.WithRedisTTL(envDuration("REDIS_TTL", einoai.DefaultRedisTTL)),
 		einoai.WithRunTimeout(envDuration("RUN_TIMEOUT", einoai.DefaultRunTimeout)),
 	)
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /ping", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"message":"pong"}`)
-	})
-	mux.Handle("/", httpapi.New(svc, cfg))
-	server := &http.Server{Addr: envOr("HTTP_ADDR", ":8080"), Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{
+		Addr:              envOr("HTTP_ADDR", ":8080"),
+		Handler:           newRouter(svc, cfg),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 	log.Printf("listening on %s", server.Addr)
 	log.Fatal(server.ListenAndServe())
 }
 
 func serverConfig(ctx context.Context) (httpapi.Config, error) {
-	cfg := httpapi.Config{Prefix: "/api", Model: os.Getenv("MODEL_NAME")}
+	cfg := httpapi.Config{Model: os.Getenv("MODEL_NAME")}
 	key, base := os.Getenv("OPENAI_API_KEY"), os.Getenv("OPENAI_BASE_URL")
 	var tools adk.ToolsConfig
 	if os.Getenv("ENABLE_CONFIRM_TOOL") == "true" {

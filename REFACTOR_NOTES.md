@@ -26,7 +26,7 @@
 
 ## 影响已有项目的变化
 
-- 示例 HTTP 服务从 Gin 切换为可复用的 `httpapi.New`，原 Gin 应用可用 `router.Any("/api/*path", gin.WrapH(handler))`，handler 配置 `Prefix: "/api"`。示例不再默认挂载返回固定结果的天气和计算工具，确认工具按需开启。
+- [Gin 示例](cmd/server/README.md) 已拆成独立 Go 模块。原来放在仓库根目录的示例配置请移到 `cmd/server/.env`。从根目录使用 `go -C cmd/server run .` 启动，使用 `go -C cmd/server test ./...` 测试。现有 Gin 项目可复用 [mountEino](cmd/server/router.go) 挂载到业务路由分组。确认工具按需开启。
 - 协议入口成功时只返回对应的协议数据。会话和运行 ID 通过 `X-Session-ID`、`X-Run-ID` 响应头提供。流开始前的错误改用 HTTP JSON。HTTP SSE 新增从 0 开始的 `id:` 行。直接使用协议 writer 时仍然不输出该行。
 - 开始运行时持久化协议名、模型和输出选项。升级前的 run 没有这些设置，仍可按 ID 查询和通过 Go 原始事件接口读取。建议先排空旧 run 再切换路由，避免混用不同版本的帧序。
 - 不再解析 `<think>…</think>`。正文原样到达客户端和业务回调，包含在标签里的文本也可见。原生结构化推理仍走独立事件。两个 OpenAI 入口输出可见文本及客户端待执行的函数调用。
