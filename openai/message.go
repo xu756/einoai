@@ -48,12 +48,21 @@ func ToSchemaMessages(req ChatCompletionsRequest) ([]*schema.Message, error) {
 
 	messages := make([]*schema.Message, 0, len(req.Messages))
 	for index, m := range req.Messages {
+		role := toSchemaRole(m.Role)
+		switch {
+		case role == "":
+			return nil, fmt.Errorf("message %d: unsupported role %q", index, m.Role)
+		case role == schema.Tool && m.ToolCallID == "":
+			return nil, fmt.Errorf("message %d: tool_call_id is required", index)
+		case role != schema.Assistant && len(m.ToolCalls) > 0:
+			return nil, fmt.Errorf("message %d: tool_calls require the assistant role", index)
+		}
 		content, parts, err := contentToSchema(m)
 		if err != nil {
 			return nil, fmt.Errorf("message %d: %w", index, err)
 		}
 		msg := &schema.Message{
-			Role:             toSchemaRole(m.Role),
+			Role:             role,
 			Content:          content,
 			Name:             m.Name,
 			ReasoningContent: m.ReasoningContent,
@@ -100,12 +109,14 @@ func toSchemaRole(role string) schema.RoleType {
 	switch role {
 	case "assistant":
 		return schema.Assistant
-	case "system":
+	case "system", "developer":
 		return schema.System
 	case "tool":
 		return schema.Tool
-	default:
+	case "user":
 		return schema.User
+	default:
+		return ""
 	}
 }
 
@@ -148,7 +159,13 @@ func textContent(text string) json.RawMessage {
 
 func contentToSchema(message ChatMessage) (string, []schema.MessageInputPart, error) {
 	if len(message.Content) == 0 || string(message.Content) == "null" {
-		return "", nil, nil
+		if message.Role == "assistant" && message.Refusal != nil {
+			return *message.Refusal, nil, nil
+		}
+		if message.Role == "assistant" && len(message.ToolCalls) > 0 {
+			return "", nil, nil
+		}
+		return "", nil, errors.New("content is required")
 	}
 	var text string
 	if err := json.Unmarshal(message.Content, &text); err == nil {
@@ -157,6 +174,9 @@ func contentToSchema(message ChatMessage) (string, []schema.MessageInputPart, er
 	var parts []contentPart
 	if err := json.Unmarshal(message.Content, &parts); err != nil {
 		return "", nil, fmt.Errorf("decode content parts: %w", err)
+	}
+	if len(parts) == 0 {
+		return "", nil, errors.New("content parts are required")
 	}
 	converted := make([]schema.MessageInputPart, 0, len(parts))
 	for index, part := range parts {

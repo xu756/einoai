@@ -2,43 +2,32 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"strconv"
 	"time"
 
+	"github.com/cloudwego/eino-ext/components/model/agenticopenai"
 	openaimodel "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
-	"github.com/gin-gonic/gin"
+	"github.com/cloudwego/eino/schema"
 	"github.com/joho/godotenv"
 	"github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
 	"github.com/xu756/einoai"
+	"github.com/xu756/einoai/httpapi"
 )
-
-type app struct {
-	model model.ToolCallingChatModel
-	svc   einoai.RunLookupService
-}
 
 func main() {
 	_ = godotenv.Load()
-
-	ctx := context.Background()
-
-	chatModel, err := openaimodel.NewChatModel(ctx, &openaimodel.ChatModelConfig{
-		APIKey:  os.Getenv("OPENAI_API_KEY"),
-		BaseURL: os.Getenv("OPENAI_BASE_URL"),
-		Model:   os.Getenv("MODEL_NAME"),
-	})
+	cfg, err := serverConfig(context.Background())
 	if err != nil {
-		log.Fatalf("create chat model: %v", err)
+		log.Fatal(err)
 	}
-
 	rdb := redis.NewClient(&redis.Options{
 		Addr:     envOr("REDIS_ADDR", "127.0.0.1:6379"),
 		Password: os.Getenv("REDIS_PASSWORD"),
@@ -50,52 +39,49 @@ func main() {
 	defer func() {
 		_ = rdb.Close()
 	}()
-	a := &app{
-		model: chatModel,
-		svc: einoai.NewService(
-			rdb,
-			einoai.WithRedisTTL(envDuration("REDIS_TTL", einoai.DefaultRedisTTL)),
-			einoai.WithRunTimeout(envDuration("RUN_TIMEOUT", einoai.DefaultRunTimeout)),
-		),
+	svc := einoai.NewService(rdb,
+		einoai.WithRedisTTL(envDuration("REDIS_TTL", einoai.DefaultRedisTTL)),
+		einoai.WithRunTimeout(envDuration("RUN_TIMEOUT", einoai.DefaultRunTimeout)),
+	)
+	server := &http.Server{
+		Addr:              envOr("HTTP_ADDR", ":8080"),
+		Handler:           newRouter(svc, cfg),
+		ReadHeaderTimeout: 10 * time.Second,
 	}
-
-	engine := gin.Default()
-	engine.GET("/ping", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"message": "pong"})
-	})
-
-	api := engine.Group("/api")
-	a.registerAISDK(api.Group("/usechat"))
-	a.registerOpenAI(api.Group("/v1"))
-
-	// 兼容你之前本地调试常用的路径。
-	api.POST("/chat/completions", a.openAICompletions)
-
-	addr := envOr("HTTP_ADDR", ":8080")
-	log.Printf("listening on %s", addr)
-	if err := engine.Run(addr); err != nil {
-		log.Fatalf("run server: %v", err)
-	}
+	log.Printf("listening on %s", server.Addr)
+	log.Fatal(server.ListenAndServe())
 }
 
-func (a *app) resolveAgent(ctx context.Context) (adk.Agent, error) {
-	weatherTool, err := NewWeatherTool(ctx)
-	if err != nil {
-		return nil, err
+func serverConfig(ctx context.Context) (httpapi.Config, error) {
+	cfg := httpapi.Config{Model: os.Getenv("MODEL_NAME")}
+	key, base := os.Getenv("OPENAI_API_KEY"), os.Getenv("OPENAI_BASE_URL")
+	var tools adk.ToolsConfig
+	if os.Getenv("ENABLE_CONFIRM_TOOL") == "true" {
+		confirm, err := confirmationTool()
+		if err != nil {
+			return cfg, err
+		}
+		tools.ToolsNodeConfig = compose.ToolsNodeConfig{Tools: []tool.BaseTool{confirm}}
 	}
-	calculatorTool, err := NewCalculatorTool(ctx)
-	if err != nil {
-		return nil, err
+	switch protocol := envOr("OPENAI_PROTOCOL", "chat"); protocol {
+	case "chat":
+		model, err := openaimodel.NewChatModel(ctx, &openaimodel.ChatModelConfig{APIKey: key, BaseURL: base, Model: cfg.Model})
+		if err != nil {
+			return cfg, err
+		}
+		cfg.Agent, err = adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{Name: "assistant", Model: model, ToolsConfig: tools})
+		return cfg, err
+	case "responses":
+		store := false
+		model, err := agenticopenai.NewResponsesModel(ctx, &agenticopenai.ResponsesConfig{APIKey: key, BaseURL: base, Model: cfg.Model, Store: &store})
+		if err != nil {
+			return cfg, err
+		}
+		cfg.AgenticAgent, err = adk.NewTypedChatModelAgent(ctx, &adk.TypedChatModelAgentConfig[*schema.AgenticMessage]{Name: "assistant", Model: model, ToolsConfig: tools})
+		return cfg, err
+	default:
+		return cfg, fmt.Errorf("unsupported OPENAI_PROTOCOL %q (use chat or responses)", protocol)
 	}
-
-	return adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
-		Model: a.model,
-		ToolsConfig: adk.ToolsConfig{
-			ToolsNodeConfig: compose.ToolsNodeConfig{
-				Tools: []tool.BaseTool{weatherTool, calculatorTool},
-			},
-		},
-	})
 }
 
 func envOr(key string, fallback string) string {

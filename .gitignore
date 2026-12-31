@@ -1,3 +1,4 @@
 .env
 tmp
 einoai
+node_modules/

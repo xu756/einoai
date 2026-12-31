@@ -6,11 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
+	"log"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/schema"
 	"github.com/redis/go-redis/v9"
 )
@@ -53,10 +54,13 @@ func (s *service) CreateRun(ctx context.Context, req CreateRunRequest) (*RunInfo
 	if req.SessionID == "" {
 		return nil, errors.New("sessionID is required")
 	}
-	if req.Agent == nil {
+	if req.Agent == nil && req.AgenticAgent == nil {
 		return nil, errors.New("agent is required")
 	}
 
+	if req.Agent != nil && req.AgenticAgent != nil {
+		return nil, errors.New("specify only one agent")
+	}
 	snapshotMessages, err := requestSnapshotMessages(req.Messages)
 	if err != nil {
 		return nil, err
@@ -95,14 +99,21 @@ func (s *service) CreateRun(ctx context.Context, req CreateRunRequest) (*RunInfo
 		}
 		return nil, err
 	}
-	if _, err := s.appendEvent(detachContext(ctx), run.SessionID, run.RunID, EventRunCreated, nil); err != nil {
+	model, _ := run.Metadata["model"].(string)
+	// Use the exact same origin timestamp for Redis and database replays.
+	if _, err := s.store.appendEvent(detachContext(ctx), RunEvent{
+		SessionID: run.SessionID, RunID: run.RunID, Type: EventRunCreated,
+		Data: RunCreatedData{Model: model}, CreatedAt: run.CreatedAt,
+	}); err != nil {
 		_ = s.store.deleteRun(context.Background(), run.SessionID, run.RunID)
 		return nil, err
 	}
 
 	runCtx, cancel := s.newRunContext(ctx)
 	s.registerRunCancel(run.RunID, cancel)
-	go s.executeRun(runCtx, cancel, cloneRunInfo(run), snapshotMessages, req.Agent, req.OnCompleted, req.OnTerminated)
+	req.Messages = snapshotMessages
+	req.RunOptions = slices.Clone(req.RunOptions)
+	go s.executeRun(runCtx, cancel, cloneRunInfo(run), req)
 
 	return cloneRunInfo(run), nil
 }
@@ -126,6 +137,25 @@ func (s *service) GetRun(ctx context.Context, sessionID string) (*RunInfo, error
 	return run, nil
 }
 
+func (s *service) LatestRun(ctx context.Context, sessionID string) (*RunInfo, error) {
+	if sessionID == "" {
+		return nil, errors.New("sessionID is required")
+	}
+	return s.store.latestRun(ctx, sessionID)
+}
+
+func (s *service) StopRun(ctx context.Context, sessionID, runID string) error {
+	if sessionID == "" || runID == "" || strings.Contains(runID, ":") {
+		return ErrRunNotFound
+	}
+	if err := s.store.stopRun(ctx, sessionID, runID); err != nil {
+		return err
+	}
+	s.markRunDeleted(runID)
+	s.cancelActiveRun(runID)
+	return nil
+}
+
 // GetRunByID returns persisted metadata for a specific run, including terminal runs.
 func (s *service) GetRunByID(ctx context.Context, sessionID string, runID string) (*RunInfo, error) {
 	if sessionID == "" {
@@ -144,211 +174,6 @@ func (s *service) GetRunByID(ctx context.Context, sessionID string, runID string
 	return run, nil
 }
 
-func requestSnapshotMessages(messages []*schema.Message) ([]*schema.Message, error) {
-	if len(messages) == 0 {
-		return nil, errors.New("messages is required")
-	}
-	out := make([]*schema.Message, len(messages))
-	for i, msg := range messages {
-		if msg == nil {
-			return nil, fmt.Errorf("message %d is required", i)
-		}
-		out[i] = cloneMessage(msg)
-	}
-	return out, nil
-}
-
-func cloneMessage(message *schema.Message) *schema.Message {
-	if message == nil {
-		return nil
-	}
-	out := *message
-	out.Extra = cloneAnyMap(message.Extra)
-
-	if message.ResponseMeta != nil {
-		responseMeta := *message.ResponseMeta
-		if message.ResponseMeta.Usage != nil {
-			usage := *message.ResponseMeta.Usage
-			responseMeta.Usage = &usage
-		}
-		if message.ResponseMeta.LogProbs != nil {
-			logProbs := *message.ResponseMeta.LogProbs
-			logProbs.Content = append([]schema.LogProb(nil), message.ResponseMeta.LogProbs.Content...)
-			for i := range logProbs.Content {
-				logProbs.Content[i].Bytes = append([]int64(nil), message.ResponseMeta.LogProbs.Content[i].Bytes...)
-				logProbs.Content[i].TopLogProbs = append([]schema.TopLogProb(nil), message.ResponseMeta.LogProbs.Content[i].TopLogProbs...)
-				for j := range logProbs.Content[i].TopLogProbs {
-					logProbs.Content[i].TopLogProbs[j].Bytes = append([]int64(nil), message.ResponseMeta.LogProbs.Content[i].TopLogProbs[j].Bytes...)
-				}
-			}
-			responseMeta.LogProbs = &logProbs
-		}
-		out.ResponseMeta = &responseMeta
-	}
-
-	if message.ToolCalls != nil {
-		out.ToolCalls = append([]schema.ToolCall(nil), message.ToolCalls...)
-		for i := range out.ToolCalls {
-			if message.ToolCalls[i].Index != nil {
-				index := *message.ToolCalls[i].Index
-				out.ToolCalls[i].Index = &index
-			}
-			out.ToolCalls[i].Extra = cloneAnyMap(message.ToolCalls[i].Extra)
-		}
-	}
-	if message.MultiContent != nil {
-		out.MultiContent = cloneLegacyMultiContent(message.MultiContent)
-	}
-	if message.UserInputMultiContent != nil {
-		out.UserInputMultiContent = cloneInputMultiContent(message.UserInputMultiContent)
-	}
-	if message.AssistantGenMultiContent != nil {
-		out.AssistantGenMultiContent = cloneOutputMultiContent(message.AssistantGenMultiContent)
-	}
-	return &out
-}
-
-func cloneLegacyMultiContent(parts []schema.ChatMessagePart) []schema.ChatMessagePart {
-	out := append([]schema.ChatMessagePart(nil), parts...)
-	for i := range out {
-		if parts[i].ImageURL != nil {
-			value := *parts[i].ImageURL
-			value.Extra = cloneAnyMap(parts[i].ImageURL.Extra)
-			out[i].ImageURL = &value
-		}
-		if parts[i].AudioURL != nil {
-			value := *parts[i].AudioURL
-			value.Extra = cloneAnyMap(parts[i].AudioURL.Extra)
-			out[i].AudioURL = &value
-		}
-		if parts[i].VideoURL != nil {
-			value := *parts[i].VideoURL
-			value.Extra = cloneAnyMap(parts[i].VideoURL.Extra)
-			out[i].VideoURL = &value
-		}
-		if parts[i].FileURL != nil {
-			value := *parts[i].FileURL
-			value.Extra = cloneAnyMap(parts[i].FileURL.Extra)
-			out[i].FileURL = &value
-		}
-	}
-	return out
-}
-
-func cloneInputMultiContent(parts []schema.MessageInputPart) []schema.MessageInputPart {
-	out := append([]schema.MessageInputPart(nil), parts...)
-	for i := range out {
-		out[i].Extra = cloneAnyMap(parts[i].Extra)
-		if parts[i].Image != nil {
-			value := *parts[i].Image
-			value.MessagePartCommon = cloneMessagePartCommon(parts[i].Image.MessagePartCommon)
-			out[i].Image = &value
-		}
-		if parts[i].Audio != nil {
-			value := *parts[i].Audio
-			value.MessagePartCommon = cloneMessagePartCommon(parts[i].Audio.MessagePartCommon)
-			out[i].Audio = &value
-		}
-		if parts[i].Video != nil {
-			value := *parts[i].Video
-			value.MessagePartCommon = cloneMessagePartCommon(parts[i].Video.MessagePartCommon)
-			out[i].Video = &value
-		}
-		if parts[i].File != nil {
-			value := *parts[i].File
-			value.MessagePartCommon = cloneMessagePartCommon(parts[i].File.MessagePartCommon)
-			out[i].File = &value
-		}
-		if parts[i].ToolSearchResult != nil {
-			value := *parts[i].ToolSearchResult
-			out[i].ToolSearchResult = &value
-		}
-	}
-	return out
-}
-
-func cloneOutputMultiContent(parts []schema.MessageOutputPart) []schema.MessageOutputPart {
-	out := append([]schema.MessageOutputPart(nil), parts...)
-	for i := range out {
-		out[i].Extra = cloneAnyMap(parts[i].Extra)
-		if parts[i].Image != nil {
-			value := *parts[i].Image
-			value.MessagePartCommon = cloneMessagePartCommon(parts[i].Image.MessagePartCommon)
-			out[i].Image = &value
-		}
-		if parts[i].Audio != nil {
-			value := *parts[i].Audio
-			value.MessagePartCommon = cloneMessagePartCommon(parts[i].Audio.MessagePartCommon)
-			out[i].Audio = &value
-		}
-		if parts[i].Video != nil {
-			value := *parts[i].Video
-			value.MessagePartCommon = cloneMessagePartCommon(parts[i].Video.MessagePartCommon)
-			out[i].Video = &value
-		}
-		if parts[i].Reasoning != nil {
-			value := *parts[i].Reasoning
-			out[i].Reasoning = &value
-		}
-		if parts[i].StreamingMeta != nil {
-			value := *parts[i].StreamingMeta
-			out[i].StreamingMeta = &value
-		}
-	}
-	return out
-}
-
-func cloneMessagePartCommon(value schema.MessagePartCommon) schema.MessagePartCommon {
-	out := value
-	out.URL = cloneStringPointer(value.URL)
-	out.Base64Data = cloneStringPointer(value.Base64Data)
-	out.Extra = cloneAnyMap(value.Extra)
-	return out
-}
-
-func cloneStringPointer(value *string) *string {
-	if value == nil {
-		return nil
-	}
-	out := *value
-	return &out
-}
-
-func cloneRunInfo(run *RunInfo) *RunInfo {
-	if run == nil {
-		return nil
-	}
-	out := *run
-	out.Metadata = cloneAnyMap(run.Metadata)
-	return &out
-}
-
-func cloneAnyMap(src map[string]any) map[string]any {
-	if src == nil {
-		return nil
-	}
-	out := make(map[string]any, len(src))
-	for key, value := range src {
-		out[key] = cloneAnyValue(value)
-	}
-	return out
-}
-
-func cloneAnyValue(value any) any {
-	switch value := value.(type) {
-	case map[string]any:
-		return cloneAnyMap(value)
-	case []any:
-		out := make([]any, len(value))
-		for i := range value {
-			out[i] = cloneAnyValue(value[i])
-		}
-		return out
-	default:
-		return value
-	}
-}
-
 func (s *service) DeleteSession(ctx context.Context, sessionID string) error {
 	if sessionID == "" {
 		return errors.New("sessionID is required")
@@ -363,153 +188,197 @@ func (s *service) DeleteSession(ctx context.Context, sessionID string) error {
 		return err
 	}
 	if run != nil && !isTerminalRunStatus(run.Status) {
-		s.markRunDeleted(run.RunID)
-		_ = s.cancelActiveRun(run.RunID)
+		if err := s.StopRun(ctx, sessionID, run.RunID); err != nil && !errors.Is(err, ErrRunNotFound) {
+			return err
+		}
 	}
 	return s.store.deleteSession(ctx, sessionID)
 }
 
 func (s *service) CancelRun(ctx context.Context, sessionID string, runID string) error {
-	if sessionID == "" {
-		return errors.New("sessionID is required")
-	}
-	if runID == "" {
-		return errors.New("runID is required")
-	}
-	run, err := s.store.getRun(ctx, sessionID, runID)
+	run, err := s.GetRunByID(ctx, sessionID, runID)
 	if err != nil {
 		return err
 	}
-	if run == nil || isTerminalRunStatus(run.Status) {
+	if isTerminalRunStatus(run.Status) {
 		return nil
 	}
-	if s.cancelActiveRun(runID) {
+	// Let the local worker persist partial output where possible. For a
+	// paused run, close the Redis pause before another instance can resume it.
+	if run.Status == RunStatusRunning && s.cancelActiveRun(runID) {
 		return nil
 	}
-	if err := s.appendFinish(ctx, sessionID, runID, "cancelled", nil, nil); err != nil {
-		return err
+	err = s.appendFinish(ctx, sessionID, runID, "cancelled", nil, nil)
+	if errors.Is(err, errRunTerminal) {
+		return nil
 	}
-	return nil
+	if err == nil {
+		s.cancelActiveRun(runID)
+	}
+	return err
 }
 
 func (s *service) SubscribeEvents(ctx context.Context, req SubscribeRequest) (EventStream, error) {
-	if req.SessionID == "" {
-		return nil, errors.New("sessionID is required")
-	}
-	if req.RunID == "" {
-		return nil, errors.New("runID is required")
-	}
-	run, err := s.store.getRun(ctx, req.SessionID, req.RunID)
+	run, err := s.GetRunByID(ctx, req.SessionID, req.RunID)
 	if err != nil {
 		return nil, err
 	}
-	if run == nil {
-		return nil, fmt.Errorf("%w: run %s for session %s", ErrRunNotFound, req.RunID, req.SessionID)
-	}
-	return newRedisEventStream(s.store, req.SessionID, req.RunID, req.AfterEventID), nil
+	stream := newRedisEventStream(s.store, req.SessionID, req.RunID, req.AfterEventID)
+	stream.terminal = isTerminalRunStatus(run.Status)
+	return stream, nil
 }
 
-func (s *service) executeRun(ctx context.Context, cancel context.CancelFunc, run *RunInfo, messages []*schema.Message, agent adk.Agent, onCompleted OnRunCompleted, onTerminated OnRunTerminated) {
+func (s *service) executeRun(ctx context.Context, cancel context.CancelFunc, run *RunInfo, req CreateRunRequest) {
 	defer cancel()
 	defer s.unregisterRunCancel(run.RunID)
 
 	sessionID, runID := run.SessionID, run.RunID
 	persistCtx := detachContext(ctx)
 
-	if s.isRunDeleted(runID) {
-		return
-	}
-	if err := s.store.setRunStatus(persistCtx, sessionID, runID, RunStatusRunning, ""); err != nil {
-		return
-	}
-	if s.isRunDeleted(runID) {
-		return
-	}
-	if _, err := s.appendEvent(persistCtx, sessionID, runID, EventRunStarted, nil); err != nil {
-		return
-	}
-
-	watchCtx, stopWatch := context.WithCancel(context.Background())
-	defer stopWatch()
-	go s.watchRunLifecycle(watchCtx, sessionID, runID, cancel)
-
-	runner := adk.NewRunner(ctx, adk.RunnerConfig{
-		Agent:           agent,
-		EnableStreaming: true,
-	})
-	iter := runner.Run(ctx, messages)
 	state := newRunEventBuilder(s, sessionID, runID)
+	err := s.startWorker(ctx, persistCtx, run, req, state, cancel)
+	if errors.Is(err, errSessionDeleted) || s.isRunDeleted(runID) {
+		return
+	}
 
-	if err := s.streamAgentEvents(ctx, iter, state); err != nil {
-		if errors.Is(err, errSessionDeleted) || errors.Is(err, errRunTerminal) || s.isRunDeleted(runID) {
+	// A provider can report an unsuccessful finish without returning a Go
+	// error. Treat those reasons the same as an explicit failure/cancellation.
+	if err == nil {
+		switch state.pendingFinish {
+		case "cancelled", "canceled":
+			err = context.Canceled
+		case "error", "failed":
+			err = errors.New("agent reported an unsuccessful finish")
+		}
+	}
+	if err == nil {
+		reason := state.pendingFinish
+		if reason == "" {
+			reason = "stop"
+		}
+		err = state.writeFinish(persistCtx, reason, state.stepUsage)
+	}
+
+	switch {
+	case err == nil:
+		run.Status = RunStatusCompleted
+	case errors.Is(err, errRunTerminal):
+		// A remote cancellation already closed the stream.
+	case errors.Is(err, context.Canceled):
+		run.Status = RunStatusCancelled
+		err = s.finishCancelled(persistCtx, state, sessionID, runID)
+	default:
+		run.Status, run.Error = RunStatusFailed, err.Error()
+		err = s.finishFailed(persistCtx, state, sessionID, runID, err)
+	}
+	if errors.Is(err, ErrRunNotFound) || errors.Is(err, errSessionDeleted) || s.isRunDeleted(runID) {
+		return
+	}
+	if err != nil && !errors.Is(err, errRunTerminal) {
+		log.Printf("einoai: could not persist terminal state for run %s: %v", runID, err)
+		return
+	}
+	if req.OnTerminated == nil && req.OnCompleted == nil {
+		return
+	}
+	if errors.Is(err, errRunTerminal) {
+		stored, getErr := s.store.getRun(persistCtx, sessionID, runID)
+		if getErr != nil || stored == nil || stored.Status != RunStatusCancelled {
 			return
 		}
-		if errors.Is(err, context.Canceled) {
-			s.finishCancelled(persistCtx, state, sessionID, runID)
-			run.Status = RunStatusCancelled
-			run.UpdatedAt = time.Now()
-			s.invokeRunHooks(persistCtx, onCompleted, onTerminated, newRunResult(run, messages, state))
-			return
+		if state.finishReason != "cancelled" {
+			state.collectPartial(persistCtx, "cancelled")
 		}
-		s.finishFailed(persistCtx, state, sessionID, runID, err)
-		run.Status = RunStatusFailed
-		run.Error = err.Error()
+		run = stored
+	} else {
 		run.UpdatedAt = time.Now()
-		s.invokeRunHooks(persistCtx, onCompleted, onTerminated, newRunResult(run, messages, state))
-		return
 	}
+	s.invokeRunHooks(persistCtx, req.OnCompleted, req.OnTerminated, newRunResult(run, req.Messages, state))
+}
 
-	if s.isRunDeleted(runID) {
-		return
+// Keep startup errors on the same terminal path as execution errors.
+func (s *service) startWorker(ctx, persistCtx context.Context, run *RunInfo, req CreateRunRequest, state *runEventBuilder, cancel context.CancelFunc) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("agent panic: %v", p)
+		}
+	}()
+	if err = s.store.setRunStatus(persistCtx, run.SessionID, run.RunID, RunStatusRunning, ""); err != nil {
+		return err
 	}
-	if !state.finished {
-		if err := state.writeFinish(persistCtx, "stop", state.stepUsage); err != nil {
-			if !errors.Is(err, errSessionDeleted) && !errors.Is(err, errRunTerminal) {
-				s.finishFailed(persistCtx, state, sessionID, runID, err)
-			}
-			return
+	if _, err = s.appendEvent(persistCtx, run.SessionID, run.RunID, EventRunStarted, nil); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	go s.watchRunLifecycle(watchCtx, run.SessionID, run.RunID, cancel)
+	if req.OnStarted != nil {
+		started := cloneRunInfo(run)
+		started.Status, started.UpdatedAt = RunStatusRunning, time.Now()
+		if err := req.OnStarted(ctx, started, cloneMessages(req.Messages)); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
-	if s.isRunDeleted(runID) {
-		return
+	err = s.runAgent(ctx, state, req)
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	run.Status = RunStatusCompleted
-	run.UpdatedAt = time.Now()
-	s.invokeRunHooks(persistCtx, onCompleted, onTerminated, newRunResult(run, messages, state))
+	return err
 }
 
 func newRunResult(run *RunInfo, input []*schema.Message, state *runEventBuilder) *RunResult {
 	var output []*schema.Message
 	var usage *schema.TokenUsage
 	var finishReason string
+	var uiChunks []UIChunkData
+	var modelResponseID string
 	if state != nil {
+		uiChunks = state.uiChunks
+		modelResponseID = state.modelResponseID
 		output = state.outputMessages
 		usage = state.usage
 		finishReason = state.finishReason
 	}
 	return &RunResult{
-		Run:          cloneRunInfo(run),
-		Input:        cloneMessages(input),
-		Output:       cloneMessages(output),
-		Messages:     cloneMessages(append(append([]*schema.Message{}, input...), output...)),
-		Usage:        cloneTokenUsage(usage),
-		FinishReason: finishReason,
+		Run:             cloneRunInfo(run),
+		Input:           cloneMessages(input),
+		Output:          cloneMessages(output),
+		Messages:        cloneMessages(append(append([]*schema.Message{}, input...), output...)),
+		Usage:           cloneTokenUsage(usage),
+		FinishReason:    finishReason,
+		ModelResponseID: modelResponseID,
+		UIChunks:        uiChunks,
 	}
 }
 
 func (s *service) watchRunLifecycle(ctx context.Context, sessionID, runID string, cancel context.CancelFunc) {
-	ticker := time.NewTicker(runLifecyclePollInterval)
+	interval := runLifecyclePollInterval
+	if ttl := s.store.ttl; ttl > 0 {
+		interval = min(interval, max(time.Millisecond, ttl/3))
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			run, err := s.store.getRun(ctx, sessionID, runID)
+			run, err := s.store.heartbeat(ctx, sessionID, runID)
 			if err != nil {
 				continue
 			}
 			if shouldCancelWatchedRun(run) {
+				// A remote stop/delete already removed the Redis keys. Don't
+				// attempt to publish a cancellation or run persistence hooks.
+				if run == nil {
+					s.markRunDeleted(runID)
+				}
 				cancel()
 				return
 			}
@@ -521,104 +390,25 @@ func shouldCancelWatchedRun(run *RunInfo) bool {
 	return run == nil || run.Status == RunStatusCancelled
 }
 
-func (s *service) finishCancelled(ctx context.Context, state *runEventBuilder, sessionID, runID string) {
+func (state *runEventBuilder) collectPartial(ctx context.Context, reason string) {
 	_ = state.closeOpenBlocks(ctx)
 	_ = state.commitAssistantMessage()
 	state.usage = addTokenUsage(state.usage, state.stepUsage)
 	state.stepUsage = nil
-	state.finishReason = "cancelled"
-	_ = s.appendFinish(ctx, sessionID, runID, "cancelled", state.usage, cloneMessages(state.outputMessages))
+	state.finishReason = reason
 }
 
-func (s *service) finishFailed(ctx context.Context, state *runEventBuilder, sessionID, runID string, runErr error) {
+func (s *service) finishCancelled(ctx context.Context, state *runEventBuilder, sessionID, runID string) error {
+	state.collectPartial(ctx, "cancelled")
+	return s.appendFinish(ctx, sessionID, runID, "cancelled", state.usage, state.outputMessages)
+}
+
+func (s *service) finishFailed(ctx context.Context, state *runEventBuilder, sessionID, runID string, runErr error) error {
 	if runErr == nil {
-		return
+		return nil
 	}
-	_ = state.closeOpenBlocks(ctx)
-	_ = state.commitAssistantMessage()
-	state.usage = addTokenUsage(state.usage, state.stepUsage)
-	state.stepUsage = nil
-	state.finishReason = "error"
-	_, _ = s.appendEvent(ctx, sessionID, runID, EventError, ErrorData{Message: runErr.Error()})
-	_ = s.appendTerminalFinish(ctx, sessionID, runID, "error", state.usage, cloneMessages(state.outputMessages), RunStatusFailed, runErr.Error())
-}
-
-func (s *service) invokeCompletionHook(ctx context.Context, sessionID, runID string, hook OnRunCompleted, result *RunResult) {
-	if hook == nil {
-		return
-	}
-	var hookErr error
-	func() {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				hookErr = fmt.Errorf("completion hook panic: %v", recovered)
-			}
-		}()
-		hookErr = hook(ctx, result)
-	}()
-	if hookErr != nil && s.completionErrorHook != nil {
-		s.completionErrorHook(ctx, sessionID, runID, hookErr)
-	}
-}
-
-func (s *service) invokeRunHooks(ctx context.Context, onCompleted OnRunCompleted, onTerminated OnRunTerminated, result *RunResult) {
-	if result == nil || result.Run == nil {
-		return
-	}
-	sessionID, runID := result.Run.SessionID, result.Run.RunID
-	if onTerminated != nil {
-		s.invokeCompletionHook(ctx, sessionID, runID, OnRunCompleted(onTerminated), result)
-	}
-	if result.Run.Status == RunStatusCompleted {
-		s.invokeCompletionHook(ctx, sessionID, runID, onCompleted, result)
-	}
-}
-
-func (s *service) streamAgentEvents(ctx context.Context, iter *adk.AsyncIterator[*adk.AgentEvent], state *runEventBuilder) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		event, ok := iter.Next()
-		if !ok {
-			return nil
-		}
-		if event == nil {
-			continue
-		}
-		if event.Err != nil {
-			return event.Err
-		}
-		if event.Output == nil || event.Output.MessageOutput == nil {
-			continue
-		}
-		mv := event.Output.MessageOutput
-		if mv.IsStreaming && mv.MessageStream != nil {
-			for {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				msg, err := mv.MessageStream.Recv()
-				if err != nil {
-					if err == io.EOF {
-						break
-					}
-					return err
-				}
-				if msg != nil {
-					if err := state.writeMessage(ctx, msg); err != nil {
-						return err
-					}
-				}
-			}
-			continue
-		}
-		if mv.Message != nil {
-			if err := state.writeMessage(ctx, mv.Message); err != nil {
-				return err
-			}
-		}
-	}
+	state.collectPartial(ctx, "error")
+	return s.appendTerminalFinish(ctx, sessionID, runID, "error", state.usage, state.outputMessages, RunStatusFailed, runErr.Error())
 }
 
 func (s *service) appendEvent(ctx context.Context, sessionID, runID string, typ EventType, data any) (*RunEvent, error) {
@@ -638,29 +428,20 @@ func (s *service) appendEvent(ctx context.Context, sessionID, runID string, typ 
 }
 
 func (s *service) appendFinish(ctx context.Context, sessionID, runID string, reason string, usage *schema.TokenUsage, output []*schema.Message) error {
-	event := RunEvent{
-		SessionID: sessionID,
-		RunID:     runID,
-		Type:      EventFinish,
-		Data: FinishData{
-			FinishReason: reason,
-			Usage:        usage,
-			Output:       output,
-		},
-	}
-	if reason == "tool_calls" || reason == "tool-calls" {
-		_, err := s.appendEvent(ctx, sessionID, runID, event.Type, event.Data)
+	if IsToolStep(reason) {
+		_, err := s.appendEvent(ctx, sessionID, runID, EventFinish, FinishData{
+			FinishReason: reason, Usage: usage, Output: output,
+		})
 		return err
 	}
 	status := RunStatusCompleted
 	switch reason {
 	case "cancelled", "canceled":
 		status = RunStatusCancelled
-	case "error":
+	case "error", "failed":
 		status = RunStatusFailed
 	}
 	return s.appendTerminalFinish(ctx, sessionID, runID, reason, usage, output, status, "")
-
 }
 
 func (s *service) appendTerminalFinish(ctx context.Context, sessionID, runID, reason string, usage *schema.TokenUsage, output []*schema.Message, status RunStatus, errText string) error {
@@ -690,25 +471,6 @@ func detachContext(ctx context.Context) context.Context {
 		return context.Background()
 	}
 	return context.WithoutCancel(ctx)
-}
-
-func cloneMessages(messages []*schema.Message) []*schema.Message {
-	if messages == nil {
-		return nil
-	}
-	out := make([]*schema.Message, len(messages))
-	for i := range messages {
-		out[i] = cloneMessage(messages[i])
-	}
-	return out
-}
-
-func cloneTokenUsage(usage *schema.TokenUsage) *schema.TokenUsage {
-	if usage == nil {
-		return nil
-	}
-	out := *usage
-	return &out
 }
 
 func (s *service) sessionLock(sessionID string) *sync.Mutex {
@@ -754,10 +516,9 @@ func (s *service) cancelActiveRun(runID string) bool {
 func (s *service) markRunDeleted(runID string) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
-	if s.deletedRuns == nil {
-		s.deletedRuns = make(map[string]struct{})
+	if s.runCancels[runID] != nil {
+		s.deletedRuns[runID] = struct{}{}
 	}
-	s.deletedRuns[runID] = struct{}{}
 }
 
 func (s *service) isRunDeleted(runID string) bool {

@@ -1,166 +1,160 @@
 # einoai
 
-`einoai` 是基于 CloudWeGo Eino ADK 的 Go run 编排包。它负责 agent 执行、Redis-backed run 状态、事件流、取消和协议适配；session history 由业务应用自己保存。
+三个 HTTP 入口共用同一个 Eino ADK Agent。AI SDK、OpenAI Chat Completions 和 OpenAI Responses 各自解析标准请求、编码 JSON 或 SSE。每次新生成都经过 Eino，统一使用业务配置、工具、人工审批和 Redis 会话。标准 SDK 可以直接创建请求，无需添加自定义请求头。
 
-核心包不依赖 Gin。业务方可以在 handler 中完成鉴权、限流、计费、agent 选择和自己的消息存储，然后调用本包。
+**刷新页面只需要会话 ID。** 首次请求向对应协议的地址发送标准请求体。刷新后向原地址发空 POST，传入相同的 `X-Session-ID`。无需找回请求体、响应头或前面收到的文本。
 
-## 设计边界
+```sh
+url=http://localhost:8080/api/v1/responses
 
-- Redis 只保存 run metadata、current run 指针和 per-run event stream。
-- einoai 不保存、不查询 session history，也不提供 `GetMessages`。
-- 正常完成时，`OnCompleted` 收到完整的输入、输出、累计 usage 和结束原因。
-- `OnTerminated` 在 completed、cancelled、failed 三种终态都会触发，适合业务持久化部分输出。
-- hook 错误只通过 `CompletionErrorHandler` 观察，不会把已完成的 run 改成失败。
-- 流式请求的最终消息仍由 AI SDK / OpenAI stream 返回；异步请求的完整消息由 hook 交给业务存储。
+# 首次发送
+curl -N "$url" -H 'Content-Type: application/json' -H 'X-Session-ID: demo' \
+  -d '{"input":"用一句话解释 Redis Stream","stream":true}'
 
-## 安装
-
-```bash
-go get github.com/xu756/einoai
+# 刷新后恢复，正常结束后也可重读
+curl -N -X POST "$url" -H 'X-Session-ID: demo'
 ```
 
-## 创建 Service
+- 正在生成时，从第一帧重放并接上实时输出。发送带正文的请求也会接回当前轮。
+- 已经结束时，空 POST 获取最近一轮，带标准请求体的 POST 发起下一轮。没有记录的空请求返回 404。
+- AI SDK 固定返回 SSE。Chat 和 Responses 按请求体的 `stream` 字段输出，恢复时沿用原格式。数据库回退不改变协议。
+- 停止当前轮用原地址 DELETE，带 `X-Session-ID`。删除整个会话使用 `DELETE /api/sessions/{session}`。
+
+**从旧版本升级**请先看[迁移表](REFACTOR_NOTES.md)。旧版按协议重复的 sessions 路由已合并。Chat Completions 需要流式输出时，请显式传 `"stream": true`。
+
+## 接到现有项目
+
+要求 Go 1.25+、Redis 和 Eino。模块使用 Eino v0.9.24，支持 `adk.Agent` 和 `adk.TypedAgent[*schema.AgenticMessage]`。
 
 ```go
-redisClient := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379"})
-svc := einoai.NewService(
-    redisClient,
-    einoai.WithRedisTTL(time.Hour),
-    einoai.WithRunTimeout(10*time.Minute),
-    einoai.WithCompletionErrorHandler(func(ctx context.Context, sessionID, runID string, err error) {
-        logger.Printf("history hook failed session=%s run=%s: %v", sessionID, runID, err)
-    }),
+package chat
+
+import (
+    "net/http"
+
+    "github.com/cloudwego/eino/adk"
+    "github.com/redis/go-redis/v9"
+    "github.com/xu756/einoai"
+    "github.com/xu756/einoai/httpapi"
 )
+
+func Handler(db *redis.Client, agent adk.Agent) http.Handler {
+    svc := einoai.NewService(db)
+    cfg := httpapi.Config{Prefix: "/api", Model: "gpt-4o", Agent: agent}
+    return httpapi.New(svc, cfg)
+}
 ```
 
-Redis TTL 默认 1 小时；传入 `0` 或负数表示不过期。run 默认最长 10 分钟，`WithRunTimeout(0)` 可关闭 service-level 超时。run 会与 HTTP 请求取消解耦，但保留 request context 中的 values，适合 tracing / tenant 信息继续传递。
+接入时只需交给包一个 Agent。以 Responses 客户端为例，HTTP 层将 `input` 和 `instructions` 转成 Eino 消息，将采样、函数定义和结构化输出转成模型选项。ADK Runner 执行后，HTTP 层把 Eino 事件编码为 Response 对象或具名 SSE 事件。同一个 Agent 也接收 Chat Completions 和 useChat 请求。详见[接入示例](docs/api.md)。
 
-## 核心 API
+返回值是标准 `http.Handler`。可以直接挂到 `http.ServeMux`，也可以用 `gin.WrapH` 接入 Gin。已有 Gin 项目可直接参考 [路由分组示例](cmd/server/router.go) 和 [接入步骤](cmd/server/README.md)。使用 Eino 新的 typed agent 时，把 `Agent` 换成 `AgenticAgent`。两者只填一个。请求的 `model` 优先，省略时采用 `Config.Model`。两者都会作为 Eino 模型选项传入。都为空时使用 Agent 自身配置，响应不会猜测模型名。
+
+### 对接主项目的数据库
+
+以下字段可选，`repo` 代表项目自己的存储实现。`OnStarted` 可在模型调用前保存用户提问，刷新时从项目历史恢复用户气泡。`OnCompleted` 保存这一轮的助手输出。Redis 未命中时才读取数据库。
 
 ```go
-type Service interface {
-    CreateRun(ctx context.Context, req CreateRunRequest) (*RunInfo, error)
-    GetRun(ctx context.Context, sessionID string) (*RunInfo, error) // 当前非终态 run
-    DeleteSession(ctx context.Context, sessionID string) error // 只删除 einoai run artifacts
-    CancelRun(ctx context.Context, sessionID, runID string) error
-    SubscribeEvents(ctx context.Context, req SubscribeRequest) (EventStream, error)
-}
-
-type RunLookupService interface {
-    Service
-    GetRunByID(ctx context.Context, sessionID, runID string) (*RunInfo, error) // 包含终态
-}
-
-type SubscribeRequest struct {
-    SessionID    string
-    RunID        string
-    AfterEventID string // 可选：从指定 Redis Stream event id 之后继续
-}
-
-type CreateRunRequest struct {
-    SessionID    string
-    Messages     []*schema.Message // 本次请求携带的完整输入快照
-    Agent        adk.Agent
-    Metadata     map[string]any
-    OnCompleted  einoai.OnRunCompleted  // 仅 completed
-    OnTerminated einoai.OnRunTerminated // completed/cancelled/failed
-}
-
-type RunResult struct {
-    Run      *RunInfo
-    Input    []*schema.Message
-    Output   []*schema.Message
-    Messages []*schema.Message // Input + Output
-    Usage    *schema.TokenUsage
-    FinishReason string
-}
+Configure: func(r *http.Request, req *einoai.CreateRunRequest) error {
+    req.OnStarted = repo.SaveInput     // func(context.Context, *einoai.RunInfo, []*schema.Message) error
+    req.OnCompleted = repo.SaveResult  // func(context.Context, *einoai.RunResult) error
+    return nil
+},
+LoadLatest:  repo.LoadLatest,  // func(context.Context, string) (*einoai.RunResult, error)
+AfterStop:   repo.DeleteTurn,  // func(context.Context, string, string) error
+AfterDelete: repo.DeleteChat,  // func(context.Context, string) error
 ```
 
-## 业务保存历史
+`SaveResult` 建议保留 `Run`（含 `Metadata`）、`Output`、`Usage`、`FinishReason`，以及存在时的 `UIChunks` 和 `ModelResponseID`。只返回最近完成的一轮，查无记录返回 `nil, nil`。停止与删除都会先清 Redis，再调用对应业务回调。详见 [HTTP API](docs/api.md)。
 
-业务方在 hook 中写入自己的数据库、对象存储或消息队列。历史保存通常使用 `OnTerminated`，并保证幂等和超时：
+示例服务没有内置租户鉴权。生产项目应先在中间件中验证调用者身份，再用 `Config.Authorize` 校验会话归属和操作权限。这个回调默认关闭。创建、查询、重连、提交答案、取消和删除都经过它。创建时先校验解析出的会话 ID，若 `Configure` 改写了 ID，还会校验新值。由服务端生成临时 ID 时，业务也要处理首次授权。
+
+```go
+Authorize: func(r *http.Request, sessionID string) error {
+    return sessions.CheckAccess(r.Context(), sessionID, r.Method)
+},
+```
+
+`Configure` 仅在创建时运行，适合限制模型和绑定业务回调。它返回的校验错误对客户端可见。`X-Session-ID` 和 `X-Run-ID` 是定位信息，不能代替鉴权。请求体默认上限为 16 MiB，包含图片等内联数据。可用 `Config.MaxBodyBytes` 调整。
+
+## 运行 Gin 示例
+
+[cmd/server](cmd/server/README.md) 拥有独立的 `go.mod` 和 `go.sum`，通过 `replace` 使用仓库中的主模块。Gin 和 godotenv 仅供示例使用。准备好 Redis 后，从仓库根目录执行以下命令。
+
+```sh
+cd cmd/server
+cp .env.example .env
+# 编辑 .env，填写 OPENAI_API_KEY、OPENAI_BASE_URL、MODEL_NAME 以及 Redis 连接信息
+go run .
+```
+
+`OPENAI_PROTOCOL` 只选择示例服务中 Eino 连接模型的方式。三个客户端入口始终同时可用。已经有 Agent 的项目可以直接使用上面的 Go 示例，无需设置这些示例环境变量。
+
+ADK 的 `OPENAI_PROTOCOL=chat`（默认）使用 Eino 的 Chat Completions 模型。`OPENAI_PROTOCOL=responses` 使用 `agenticopenai.NewResponsesModel` 和 typed agent。两种配置都提供全部三个客户端入口。`OPENAI_BASE_URL` 填基础地址，如 `https://api.openai.com/v1`。`ENABLE_CONFIRM_TOOL=true` 启用示例确认工具。
+
+## HTTP 入口
+
+示例服务使用 `/api` 前缀。省略 `Config.Prefix` 可直接提供 `/v1/responses` 等路径。
+
+| 用途 | 路径 | 方法 |
+| --- | --- | --- |
+| AI SDK UI Message Stream | `/api/usechat/completions` | POST、DELETE |
+| OpenAI Chat Completions | `/api/v1/chat/completions` | POST、DELETE |
+| OpenAI Responses | `/api/v1/responses` | POST、DELETE |
+| AI SDK 默认的活动流探测 | `/api/usechat/completions/{session}/stream` | GET |
+| 查看状态、提交人工确认、删除会话 | `/api/sessions/{session}` | GET、POST、DELETE |
+
+协议格式和模型能力分别处理。例如，客户端声明的函数会通过 Eino 模型选项传入。ADK 已执行的工具保留在服务端，需要客户端执行的最终调用按各自协议返回。单次执行只生成一个候选，暂不提供后台任务、托管工具和 OpenAI 资源管理接口。各入口选项与限制见 [HTTP 文档](docs/api.md)。
+
+## 直接使用 Go 核心
 
 ```go
 run, err := svc.CreateRun(ctx, einoai.CreateRunRequest{
     SessionID: sessionID,
-    Messages:  messages,
+    Messages:  messages, // 本次请求的完整 []*schema.Message 快照
     Agent:     agent,
-    OnTerminated: func(ctx context.Context, result *einoai.RunResult) error {
-        return historyRepo.Replace(ctx, result.Run.SessionID, result.Messages)
-    },
 })
+if err != nil { return err }
+events, err := svc.SubscribeEvents(ctx, einoai.SubscribeRequest{
+    SessionID: run.SessionID, RunID: run.RunID,
+})
+if err != nil { return err }
+defer events.Close()
 ```
 
-`Messages` 是输入快照后接 assistant/tool 输出。创建 run 时会复制输入消息、主要多模态结构与 metadata，并在副本上注入内部 message ID，不会修改调用方传入的 `schema.Message`。取消和 agent 错误会在 Redis 终态写入后调用 `OnTerminated`，其中可能包含部分输出和已经产生的累计 token usage；删除整个 session 不触发 hook。hook 返回错误不改变 run 状态。
+`GetRun` 仅查询当前非终态 run，`LatestRun` 优先返回活动轮，否则返回最近终态。`GetRunByID` 能读到 TTL 内的指定运行。`ResumeRun` 只接受正在等待的中断，`CancelRun` 结束执行并保留取消记录，`StopRun` 移除指定的活动轮。`DeleteSession` 清理运行数据，不会删除业务历史。各协议也可以单独使用 [aisdk](aisdk/README.md)、[openai](openai/README.md) 或 [responses](responses/README.md)。
 
-两个 SSE writer 都返回协议无关的结果，方便流结束后落库：
+## 生命周期与存储
 
-```go
-type StreamResult struct {
-    Output       []*schema.Message
-    Usage        *schema.TokenUsage
-    FinishReason string
-}
+- 同一个 session 最多一个活动 run，包括等待确认的 run。HTTP 自动接回活动轮。直接调用 Go 核心时，冲突可用 `errors.Is(err, einoai.ErrRunActive)` 判断。
+- 请求断开只关闭订阅。run 保留请求 context 的值，受 `WithRunTimeout` 限制，默认 10 分钟，包含等待确认的时间。传非正数可关闭超时。
+- Redis 保存 run 元数据、当前和最近结束的运行指针以及事件流。流中包含工具事件与结束时的完整或部分输出。`WithRedisTTL` 默认 1 小时，非正数表示不过期。执行进程会在等待模型或人工确认期间续期，结束后按 TTL 保留。TTL 要为 Redis 延迟和进程调度留出余量。
+- Eino 检查点保存在执行进程内。其他实例可通过 Redis 递交恢复数据。执行进程退出后，仍可读取留存的事件，无法接管未完成的执行。遇到失去执行进程的 run，可取消或等待 TTL。
+- `OnCompleted` 仅成功时调用。`OnTerminated` 用于完成、失败和取消，可获得部分输出。删除仍在执行的会话不会触发新的历史写入回调。已执行的写入由业务自行管理。回调在执行进程内运行，错误交给 `WithCompletionErrorHandler`。业务写入请按 run ID 做幂等。
+- 文本中的 `<think>` 原样传递，不解析也不删除。推理事件来自模型的结构化字段。旧模型若把私密推理写进正文，须在上游关闭这种输出或自行过滤。
+
+## 验证
+
+主模块和 Gin 示例分别测试。以下命令在仓库根目录执行。
+
+```sh
+go test ./...
+go test -race ./...
+go vet ./...
+
+go -C cmd/server test ./...
+go -C cmd/server test -race ./...
+go -C cmd/server vet ./...
 ```
 
-业务历史存储与 Redis 生命周期相互独立。终态 run metadata 和 event stream 保留到 1 小时 TTL 自动过期，方便订阅者在有效期内重放。
+默认测试使用 miniredis、真实 Eino Agent、OpenAI Go SDK 及本地模拟的模型 HTTP 服务，不需要外部 API 密钥。还可以针对独立的本地测试 Redis 验证长时间暂停、会话独占和跨实例恢复。
 
-## 协议适配
-
-| 包 | 职责 |
-| --- | --- |
-| `github.com/xu756/einoai` | run 编排、Redis 状态、事件、取消和完成 hook |
-| `github.com/xu756/einoai/aisdk` | AI SDK UIMessage 请求转换和 UI Message Stream 输出 |
-| `github.com/xu756/einoai/openai` | OpenAI Chat Completions 请求转换和统一 SSE 流输出 |
-| `cmd/server` | 示例 Gin 服务，不是核心包 |
-
-请求转换仍然使用：
-
-```go
-schemaMessages, err := aisdk.ToSchemaMessages(req)
-schemaMessages, err := openai.ToSchemaMessages(req)
+```sh
+EINOAI_TEST_REDIS_ADDR=127.0.0.1:6379 go test -count=1 -run TestRedisPauseAcrossInstances .
 ```
 
-历史读取应直接访问业务自己的 `historyRepo`，不要从 einoai 查询。run 状态接口只返回 run metadata：
+可选的 JavaScript 联调使用 Node.js 22+，只请求本地测试服务，依赖版本由锁文件固定。
 
-```json
-{"run":{"session_id":"session_1","run_id":"run_1","status":"running"}}
-```
-
-实时事件仍可通过 `SubscribeEvents` 消费；支持 text、reasoning、tool call、tool result、finish 和 usage。
-
-## 并发与状态一致性
-
-- 同一 session 的 run 创建通过 Redis 原子占位，多个服务实例同时创建时只允许一个成功，其余返回可用 `errors.Is(err, einoai.ErrRunActive)` 判断的错误。
-- 终态 finish event、run status 与 `current_run` 清理在同一个 Redis 原子操作中完成；`completed`、`cancelled`、`failed` 都不可逆。
-- `DeleteSession` 对 session ID 中 Redis glob 字符（如 `*`、`?`、`[]`）做转义，并对扫描结果做精确 key 结构过滤；像 `tenant` 与 `tenant:child` 这样的 session 不会互相误删。
-- `GetRun` 仍表示“当前活动 run”；`NewService` 返回 `RunLookupService`，支持 `GetRunByID` 查询 TTL 内的终态 run metadata。基础 `Service` 方法集保持兼容。
-
-## Redis 存储
-
-核心包只创建以下类型的 key：
-
-- run metadata：状态、错误、时间、metadata；
-- current run 指针；
-- per-run Redis Stream 事件。
-
-session history、输入消息和业务消息 ID 不由 einoai 持久化。终态事件暂存完整/部分输出供订阅者取回，并在 1 小时 TTL 后自动过期。`DeleteSession` 会中断活动 run 并删除上述 Redis artifacts，不会自动删除业务数据库中的 history。
-
-## 取消、错误与重连
-
-- `CancelRun(ctx, sessionID, runID)` 精确取消指定 run；终态不可逆，不会被迟到的 worker 覆盖。
-- 活动 worker 会周期性检查 Redis run 状态，因此其它实例执行的取消/删除也能传播到本地 run context。
-- agent 错误会写入 error/finish 事件并将 run 标记为 failed。
-- 取消和失败不会触发 `OnCompleted`，但会触发 `OnTerminated`。
-- `SubscribeEvents` 按 `sessionID + runID` 订阅；可通过 `AfterEventID` 从某个内部 event id 之后继续读取。协议适配层暂不自动把 HTTP `Last-Event-ID` 映射为该游标，因为一个内部事件可能展开为多个 SSE frame。
-- `cmd/server` 的 completions 和 run 订阅是纯 SSE 接口：解析请求、创建 run 或建立订阅失败时，也会输出对应协议的 error frame 和 `[DONE]`。创建、查询、删除、取消等非流接口仍返回 HTTP JSON 错误。
-
-## 示例服务
-
-`cmd/server` 只展示 AI SDK 与 OpenAI 两套最小 handler：创建/查询/取消 run，并把 completions 和订阅统一写成 SSE。示例不连接业务数据库、不保存聊天历史，也不提供 history endpoint；需要持久化时，由主程序使用 writer 返回的 `StreamResult` 或 `OnTerminated` 接入自己的存储。`REDIS_TTL` 默认 `1h`。
-
-## 测试
-
-```bash
-env GOCACHE=/tmp/edgeinfer-go-build go test ./...
+```sh
+npm ci --prefix integration/sdk --ignore-scripts
+EINOAI_TEST_SDK=1 go test -count=1 -run TestJavaScriptSDKs ./httpapi
 ```

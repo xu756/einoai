@@ -1,52 +1,29 @@
 # einoai/aisdk
 
-`github.com/xu756/einoai/aisdk` 将 AI SDK UIMessage 请求转换为 Eino `schema.Message`，并把核心 `RunEvent` 输出为 UI Message Stream v1。它不保存或读取 session history。
+`POST /api/usechat/completions` 接收 AI SDK UIMessage，输出 UI Message Stream v1。支持文本、原生推理、多模态输入、服务端工具调用和结束时的用量。HTTP 使用方式见[统一接口](../docs/api.md)。
 
-## 请求转换
+默认 transport 提交的 `id`、`messages`、`trigger`、`messageId` 可通过 `DecodeCompletionsRequest` 读取。UI 历史支持动态工具、审批和拒绝、来源、文件、自定义数据与 provider metadata。默认重连地址是 `GET /api/usechat/completions/{session}/stream`，完整示例见 [HTTP 文档](../docs/api.md)。
+
+ADK 可以显式追加 UI 事件。框架负责 start、finish、abort、error 和结束标记。其他事件使用 AI SDK UIMessageChunk 的字段与顺序。仅显式的 `aisdk.Chunk` 会作为补充事件公开给 UI。
 
 ```go
-req, err := aisdk.DecodeCreateRunRequest(body)
-messages, err := aisdk.ToSchemaMessages(req)
+gen.Send(&adk.AgentEvent{Output: &adk.AgentOutput{
+    CustomizedOutput: aisdk.Chunk{
+        "type": "source-url", "sourceId": "doc-1", "url": "https://example.com",
+    },
+}})
 ```
 
-转换会保留 UI message 的角色、parts、工具调用、reasoning、metadata 和多模态输入。请求中的 `messages` 必须非空。
+useChat 与两个 OpenAI 入口共用 ADK Runner，使用同一个 Agent、审批逻辑和运行钩子。
 
-## 运行与流
+自行编写 handler 时，先调用 `DecodeCreateRunRequest` 和 `ToSchemaMessages`，将消息传给 `svc.CreateRun`，再订阅原始事件。以下代码使用已打开的 `stream`。
 
 ```go
-run, err := svc.CreateRun(ctx, einoai.CreateRunRequest{
-    SessionID: sessionID,
-    Messages:  messages,
-    Agent:     agent,
-    OnTerminated: func(ctx context.Context, result *einoai.RunResult) error {
-        return historyRepo.Replace(ctx, result.Run.SessionID, result.Messages)
-    },
-})
-stream, err := svc.SubscribeEvents(ctx, einoai.SubscribeRequest{
-    SessionID:    run.SessionID,
-    RunID:        run.RunID,
-    AfterEventID: "", // 重连时可传内部 event id
-})
 defer stream.Close()
 aisdk.SetEventStreamHeaders(w.Header())
 result, err := aisdk.WriteEventStreamTo(ctx, w, flush, stream)
-// result.Output 是完整/部分 Eino 输出；result.Usage 是整个 agent run 的累计 token usage。
-// 应用可将 result 落库；Redis run/event 数据按 1 小时 TTL 自动过期。
 ```
 
-`OnCompleted` 只在正常完成时调用；`OnTerminated` 覆盖完成、取消和异常。hook 错误不会改变 run 状态，应用应自行处理幂等、超时和重试。
+`result.Output` 包含 Eino 消息，`result.Usage` 是累计用量。若客户端提前离开，通过创建请求的 `OnTerminated` 取得最终结果。工具由服务端执行，UI 可根据 `providerExecuted` 避免重复执行。收到 `data-interrupt` 时，从 `data.id` 和 `data.targets` 构造恢复请求。
 
-completions 和 run 订阅在建立 `EventStream` 前失败时，也应调用 `WriteEventStreamErrorTo`，以 UI Message Stream error part 后接 `data: [DONE]` 结束。创建、查询、删除和取消 run 仍使用普通 HTTP JSON 错误。
-
-## Response helpers
-
-- `NewCreateRunResponse(run)` 返回创建结果。
-- `NewRunResponse(run)` 返回只包含 run metadata 的状态响应，不包含 history。
-- `NewCancelResponse()` 和 `NewDeleteSessionResponse()` 返回 `{ "ok": true }`。
-
-`GET /sessions/:sessionId` 的 history 应由应用自己的 endpoint 查询。实时 stream 使用 UI Message Stream 的 text、reasoning、provider-executed tool、finish/error/abort 事件；Eino 完整输出和累计 usage 同时由 writer 以 `StreamResult` 返回。
-
-
-## Run 查询与生命周期
-
-`GetRun(sessionID)` 只返回当前非终态 run；需要读取已经完成、取消或失败的 run metadata 时，使用 `NewService` 返回的 `RunLookupService.GetRunByID(sessionID, runID)`。默认 run timeout 为 10 分钟，可通过 `WithRunTimeout` 修改。
+独立 writer 输出 `data:` 帧和 `[DONE]`。需要带帧号的续读时使用 `httpapi.New`。原始事件游标仅供 `SubscribeRequest.AfterEventID` 使用。

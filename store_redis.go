@@ -38,6 +38,12 @@ func currentRunKey(sessionID string) string {
 	return fmt.Sprintf("chat:sessions:%s:current_run", sessionID)
 }
 
+// The active pointer is also the session lock. Keep the most recently
+// finished run separately so reading it never prevents the next turn.
+func latestRunKey(sessionID string) string {
+	return fmt.Sprintf("chat:sessions:%s:latest_run", sessionID)
+}
+
 func sessionKeysPattern(sessionID string) string {
 	return fmt.Sprintf("chat:sessions:%s:*", escapeRedisGlob(sessionID))
 }
@@ -170,11 +176,16 @@ return 0
 }
 
 func (s *redisStore) getRun(ctx context.Context, sessionID, runID string) (*RunInfo, error) {
+	// Run IDs are a single Redis key segment. Session IDs may contain
+	// colons, so never allow an alternative split of a stored key.
+	if strings.Contains(runID, ":") {
+		return nil, nil
+	}
 	values, err := s.rdb.HGetAll(ctx, runMetaKey(sessionID, runID)).Result()
 	if err != nil {
 		return nil, err
 	}
-	if len(values) == 0 {
+	if values["session_id"] != sessionID || values["run_id"] != runID {
 		return nil, nil
 	}
 	return runInfoFromHash(values), nil
@@ -193,9 +204,52 @@ func (s *redisStore) getCurrentRun(ctx context.Context, sessionID string) (*RunI
 		return nil, err
 	}
 	if run == nil {
-		_ = s.rdb.Del(ctx, currentRunKey(sessionID)).Err()
+		_ = s.clearCurrentRunIfMatches(ctx, sessionID, runID)
 	}
 	return run, nil
+}
+
+func (s *redisStore) latestRun(ctx context.Context, sessionID string) (*RunInfo, error) {
+	// MGET sees either side of the atomic handoff in finishRun, never a gap.
+	ids, err := s.rdb.MGet(ctx, currentRunKey(sessionID), latestRunKey(sessionID)).Result()
+	if err != nil {
+		return nil, err
+	}
+	id, _ := ids[0].(string)
+	if id == "" {
+		id, _ = ids[1].(string)
+	}
+	if id == "" {
+		return nil, nil
+	}
+	run, err := s.getRun(ctx, sessionID, id)
+	if err != nil || run == nil || !isTerminalRunStatus(run.Status) {
+		return run, err
+	}
+	// The stream may have been evicted separately from the metadata.
+	n, err := s.rdb.XLen(ctx, runEventsKey(sessionID, id)).Result()
+	if err != nil || n == 0 {
+		return nil, err
+	}
+	return run, nil
+}
+
+func (s *redisStore) stopRun(ctx context.Context, sessionID, runID string) error {
+	// Another worker may already have finished or started the next turn.
+	const stop = `
+if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call("DEL", KEYS[1], KEYS[2], KEYS[3])
+return 1`
+	removed, err := s.rdb.Eval(ctx, stop, []string{
+		currentRunKey(sessionID), runMetaKey(sessionID, runID), runEventsKey(sessionID, runID),
+	}, runID).Int()
+	if err != nil {
+		return err
+	}
+	if removed == 0 {
+		return ErrRunNotFound
+	}
+	return nil
 }
 
 func (s *redisStore) deleteRun(ctx context.Context, sessionID, runID string) error {
@@ -238,25 +292,11 @@ func belongsToSessionKey(sessionID, key string) bool {
 		return false
 	}
 	suffix := strings.TrimPrefix(key, prefix)
-	if suffix == "current_run" {
+	if suffix == "current_run" || suffix == "latest_run" {
 		return true
 	}
 	parts := strings.Split(suffix, ":")
 	return len(parts) == 3 && parts[0] == "runs" && parts[1] != "" && (parts[2] == "meta" || parts[2] == "events")
-}
-
-func (s *redisStore) getRunForEvents(ctx context.Context, sessionID, runID string) (*RunInfo, error) {
-	current, err := s.getCurrentRun(ctx, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	if current != nil {
-		if current.RunID != runID {
-			return nil, nil
-		}
-		return current, nil
-	}
-	return s.getRun(ctx, sessionID, runID)
 }
 
 func runInfoFromHash(values map[string]string) *RunInfo {
@@ -268,7 +308,12 @@ func runInfoFromHash(values map[string]string) *RunInfo {
 		_ = json.Unmarshal([]byte(values["metadata"]), &metadata)
 	}
 
+	var pause *Interrupt
+	if raw := values["interrupt"]; raw != "" {
+		_ = json.Unmarshal([]byte(raw), &pause)
+	}
 	return &RunInfo{
+		Interrupt: pause,
 		SessionID: values["session_id"],
 		RunID:     values["run_id"],
 		Status:    RunStatus(values["status"]),
@@ -297,6 +342,10 @@ func (s *redisStore) appendEvent(ctx context.Context, ev RunEvent) (*RunEvent, e
 		return nil, fmt.Errorf("marshal event: %w", err)
 	}
 
+	var pauseID, pauseJSON string
+	if pause, ok := ev.Data.(Interrupt); ok && ev.Type == EventInterrupted {
+		pauseID, pauseJSON = pause.ID, string(data)
+	}
 	const script = `
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	return "__missing__"
@@ -306,6 +355,9 @@ if status == "completed" or status == "cancelled" or status == "failed" then
 	return "__terminal__"
 end
 local id = redis.call("XADD", KEYS[2], "*", "data", ARGV[1], "ts", ARGV[2])
+if ARGV[5] ~= "" then
+ redis.call("HSET",KEYS[1],"status","interrupted","pause_id",ARGV[5],"interrupt",ARGV[6],"updated_at",ARGV[2])
+end
 local ttl = tonumber(ARGV[3])
 if ttl and ttl > 0 then
 	redis.call("PEXPIRE", KEYS[1], ttl)
@@ -320,7 +372,7 @@ return id
 		runMetaKey(ev.SessionID, ev.RunID),
 		runEventsKey(ev.SessionID, ev.RunID),
 		currentRunKey(ev.SessionID),
-	}, string(body), ev.CreatedAt.UnixMilli(), s.ttlMilliseconds(), ev.RunID).Result()
+	}, string(body), ev.CreatedAt.UnixMilli(), s.ttlMilliseconds(), ev.RunID, pauseID, pauseJSON).Result()
 	if err != nil {
 		return nil, err
 	}
@@ -345,7 +397,18 @@ func (s *redisStore) finishRun(ctx context.Context, ev RunEvent, status RunStatu
 	}
 	data, err := json.Marshal(ev.Data)
 	if err != nil {
-		return nil, fmt.Errorf("marshal terminal event data: %w", err)
+		// A provider can attach non-JSON extras to partial output. If even
+		// failure/cancellation cannot encode it, still release the session.
+		finish, ok := ev.Data.(FinishData)
+		if !ok || status == RunStatusCompleted {
+			return nil, fmt.Errorf("marshal terminal event data: %w", err)
+		}
+		finish.Output = nil
+		ev.Data = finish
+		data, err = json.Marshal(finish)
+		if err != nil {
+			return nil, err
+		}
 	}
 	body, err := json.Marshal(storedEvent{
 		Type:      ev.Type,
@@ -356,6 +419,16 @@ func (s *redisStore) finishRun(ctx context.Context, ev RunEvent, status RunStatu
 		return nil, fmt.Errorf("marshal terminal event: %w", err)
 	}
 
+	// Publish error and finish in the same script. A competing cancellation
+	// must not leave an error frame followed by a cancelled terminal event.
+	var errorBody []byte
+	if status == RunStatusFailed {
+		payload, _ := json.Marshal(ErrorData{Message: errText})
+		errorBody, err = json.Marshal(storedEvent{Type: EventError, Data: payload, CreatedAt: ev.CreatedAt.UnixMilli()})
+		if err != nil {
+			return nil, err
+		}
+	}
 	const script = `
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	return "__missing__"
@@ -364,12 +437,18 @@ local current_status = redis.call("HGET", KEYS[1], "status")
 if current_status == "completed" or current_status == "cancelled" or current_status == "failed" then
 	return "__terminal__"
 end
+if ARGV[7] ~= "" then
+	redis.call("XADD", KEYS[2], "*", "data", ARGV[7], "ts", ARGV[2])
+end
 local id = redis.call("XADD", KEYS[2], "*", "data", ARGV[1], "ts", ARGV[2])
 redis.call("HSET", KEYS[1], "status", ARGV[3], "updated_at", ARGV[2], "error", ARGV[4])
-if redis.call("GET", KEYS[3]) == ARGV[5] then
-	redis.call("DEL", KEYS[3])
-end
+redis.call("HDEL",KEYS[1],"interrupt","pause_id","resume")
 local ttl = tonumber(ARGV[6])
+if redis.call("GET", KEYS[3]) == ARGV[5] then
+ redis.call("SET", KEYS[4], ARGV[5])
+ if ttl > 0 then redis.call("PEXPIRE", KEYS[4], ttl) end
+ redis.call("DEL", KEYS[3])
+end
 if ttl and ttl > 0 then
 	redis.call("PEXPIRE", KEYS[1], ttl)
 	redis.call("PEXPIRE", KEYS[2], ttl)
@@ -379,8 +458,8 @@ return id
 	result, err := s.rdb.Eval(ctx, script, []string{
 		runMetaKey(ev.SessionID, ev.RunID),
 		runEventsKey(ev.SessionID, ev.RunID),
-		currentRunKey(ev.SessionID),
-	}, string(body), ev.CreatedAt.UnixMilli(), string(status), errText, ev.RunID, s.ttlMilliseconds()).Result()
+		currentRunKey(ev.SessionID), latestRunKey(ev.SessionID),
+	}, string(body), ev.CreatedAt.UnixMilli(), string(status), errText, ev.RunID, s.ttlMilliseconds(), string(errorBody)).Result()
 	if err != nil {
 		return nil, err
 	}
@@ -398,11 +477,27 @@ return id
 	return &ev, nil
 }
 
-func (s *redisStore) expire(ctx context.Context, key string) {
-	if s.ttl <= 0 {
-		return
+// heartbeat extends the three keys together while the original worker
+// still owns the session. A quiet model or a human pause can outlast the TTL.
+// Never create missing keys or renew the retention period of terminal runs.
+func (s *redisStore) heartbeat(ctx context.Context, sessionID, runID string) (*RunInfo, error) {
+	const script = `
+local status=redis.call("HGET",KEYS[1],"status")
+if not status then return "" end
+if status=="completed" or status=="failed" or status=="cancelled" then return status end
+if redis.call("GET",KEYS[3])~=ARGV[1] then return "" end
+local ttl=tonumber(ARGV[2])
+if ttl>0 then
+	for i=1,3 do
+		if redis.call("PTTL",KEYS[i])<ttl/2 then redis.call("PEXPIRE",KEYS[i],ttl) end
+	end
+end
+return status`
+	status, err := s.rdb.Eval(ctx, script, []string{runMetaKey(sessionID, runID), runEventsKey(sessionID, runID), currentRunKey(sessionID)}, runID, s.ttlMilliseconds()).Text()
+	if err != nil || status == "" {
+		return nil, err
 	}
-	_ = s.rdb.Expire(ctx, key, s.ttl).Err()
+	return &RunInfo{Status: RunStatus(status)}, nil
 }
 
 func (s *redisStore) readAfter(ctx context.Context, sessionID, runID, lastID string, block time.Duration, count int64) ([]*RunEvent, error) {

@@ -1,6 +1,6 @@
 #:schema https://json.schemastore.org/any.json
 
-env_files = []
+env_files = ["cmd/server/.env"]
 root = "."
 testdata_dir = "testdata"
 tmp_dir = "tmp"
@@ -8,7 +8,7 @@ tmp_dir = "tmp"
 [build]
   args_bin = []
   bin = "./cmd/server/tmp/main"
-  cmd = "go build -o cmd/server/tmp/main cmd/server/main.go"
+  cmd = "go -C cmd/server build -o ./tmp/main ."
   delay = 1000
   entrypoint = ["./cmd/server/tmp/main"]
   exclude_dir = ["assets", "tmp", "vendor", "testdata"]
@@ -19,7 +19,7 @@ tmp_dir = "tmp"
   full_bin = ""
   ignore_dangerous_root_dir = false
   include_dir = []
-  include_ext = ["go", "tpl", "tmpl", "html"]
+  include_ext = ["go", "mod", "sum", "tpl", "tmpl", "html"]
   include_file = []
   kill_delay = "0s"
   log = "build-errors.log"

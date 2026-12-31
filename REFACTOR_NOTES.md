@@ -1,48 +1,44 @@
-# Refactor notes
+# 从旧版迁移
 
-这次重构重点是让 `einoai` 更适合作为可复用的 run orchestration 包，而不是只修示例 handler。
+## 路由替换
 
-## 核心修复
+原来的 `/api/usechat` 和 `/api/v1` 各维护一组 sessions 路由，现已合并。页面只需记住会话 ID 和使用的协议。以下 `{旧前缀}` 表示这两个旧前缀之一。
 
-- 同一 session 创建 run 改为 Redis Lua 原子占位，避免多实例并发创建两个活动 run。
-- run 终态（`completed` / `cancelled` / `failed`）不可逆，终态后事件写入会被拒绝。
-- Redis event append 的“状态检查 + XADD + TTL 刷新”合并为原子 Lua 操作。
-- 删除 session 后，旧 worker 不再异步执行整 session 删除，避免误删随后创建的新 run。
-- 活动 worker 每秒检查一次 Redis lifecycle；其它实例执行取消或删除后，本地执行 context 会被取消。
-- `DeleteSession` 对 Redis glob 字符做转义，并对扫描结果做精确 key 结构过滤，避免相似 session ID 互相误删。
+| 原调用 | 新调用 |
+| --- | --- |
+| `POST /api/usechat/completions` | 路径不变，支持 UI 的 `id` 作为会话 ID |
+| `POST /api/chat/completions` | `POST /api/v1/chat/completions` |
+| `POST /api/v1/chat/completions` | 路径不变。需要 SSE 时传 `"stream":true` |
+| `POST {旧前缀}/sessions/{s}` | 直接向协议入口 POST 标准请求体，传 `X-Session-ID: {s}` |
+| `GET / DELETE {旧前缀}/sessions/{s}` | `GET / DELETE /api/sessions/{s}` |
+| `GET {旧前缀}/sessions/{s}/runs/{r}` | `GET /api/sessions/{s}` 查询活动或最近一轮 |
+| `POST {旧前缀}/sessions/{s}/runs/{r}` 订阅 | 向原协议地址发送空 POST，传 `X-Session-ID: {s}` |
+| `POST {旧前缀}/sessions/{s}/runs/{r}/cancel` | 向原协议地址发送 DELETE，传 `X-Session-ID: {s}` |
 
-## API / 使用体验
+新入口 `POST /api/v1/responses` 使用 `input`。`POST /api/sessions/{s}` 专用于提交 ADK 中断答案。详情见 [HTTP 文档](docs/api.md)。
 
-- 新增 `WithRunTimeout`，默认 10 分钟；传 `<= 0` 可关闭 service-level deadline。
-- 新增 `SubscribeRequest.AfterEventID`，支持从内部 Redis Stream event id 后继续消费。
-- 新增 `ErrRunActive` / `ErrRunNotFound`，便于 `errors.Is` 做协议层错误映射。
-- 保留原 `Service` 方法集；新增 `RunLookupService` 扩展接口提供 `GetRunByID`。`NewService` 返回该扩展接口，因此正常调用可直接查询终态 run，同时已有只实现 `Service` 的 mock 不受影响。
-- `EventStream.Close()` 现在能立即打断阻塞中的 `Next()`。
-- `CreateRun` 返回的 `RunInfo` 与后台 worker 使用的对象分离，避免后台状态更新与调用方读取同一指针。
-- 输入 `schema.Message` 会复制后再注入内部 message ID；包括 metadata、tool calls、旧/新多模态字段等主要可变结构，不再原地修改调用方消息。
+## 统一使用 Eino
 
-## 协议适配
+- 升级本 PR 的中间版本时，删除 `OPENAI_MODE` 和 `cfg.UseOpenAI(...)` 等直接转发配置。三个入口共用一个 `Agent` 或 `AgenticAgent`。示例只需在 `OPENAI_PROTOCOL` 指定 Eino 采用的上游接口。
+- 原先直接转发的运行记录无法重建 Eino 事件。升级前请让旧任务执行完毕并切换到新记录。新建的会话使用相同的业务钩子保存结果，回退到数据库时保存 `Run`、`Output`、`Usage`、`FinishReason`、`UIChunks` 和 `ModelResponseID`。旧版的转发帧字段已删除。
+- SDK 普通调用保持原来的三个生成路径。AI SDK 默认 GET 重连仅返回活动流，空 POST 也能读取已完成的一轮。应用负责验证调用者、模型、工具以及上游存储 ID 的归属。
+- 标准协议中的提供商特有能力受 Eino 模型限制。多个候选、后台任务、托管工具等请求会明确报错，不会切换到绕过 Agent 的执行路径。
 
-- OpenAI 兼容入口在未提供显式 session ID 时生成唯一临时 session，不再按 model 复用同一个 session。
-- AI SDK 示例 `/completions` 同样使用唯一临时 session，避免无状态并发请求互相冲突。
-- tool call 输出顺序改为确定性顺序，避免 map iteration 导致流输出顺序不稳定。
-- 示例服务新增按 run id 查询路由，并将 `ErrRunActive` 映射为 HTTP 409、`ErrRunNotFound` 映射为 HTTP 404。
-- 示例 `.env` 增加 `REDIS_TTL` 与 `RUN_TIMEOUT`。
+## 影响已有项目的变化
 
-## 行为变化与迁移提醒
+- [Gin 示例](cmd/server/README.md) 已拆成独立 Go 模块。原来放在仓库根目录的示例配置请移到 `cmd/server/.env`。从根目录使用 `go -C cmd/server run .` 启动，使用 `go -C cmd/server test ./...` 测试。现有 Gin 项目可复用 [mountEino](cmd/server/router.go) 挂载到业务路由分组。确认工具按需开启。
+- 协议入口成功时只返回对应的协议数据。会话和运行 ID 通过 `X-Session-ID`、`X-Run-ID` 响应头提供。流开始前的错误改用 HTTP JSON。HTTP SSE 新增从 0 开始的 `id:` 行。直接使用协议 writer 时仍然不输出该行。
+- 开始运行时持久化协议名、模型和输出选项。升级前的 run 没有这些设置，仍可按 ID 查询和通过 Go 原始事件接口读取。建议先排空旧 run 再切换路由，避免混用不同版本的帧序。
+- 不再解析 `<think>…</think>`。正文原样到达客户端和业务回调，包含在标签里的文本也可见。原生结构化推理仍走独立事件。两个 OpenAI 入口输出可见文本及客户端待执行的函数调用。
+- `Service` 和 `RunLookupService` 方法集保持不变。`NewService` 的静态返回类型扩展为 `ResumableService`。自行实现的 `ResumableService` 需提供 `ResumeRun`、`LatestRun` 和 `StopRun`。若将构造函数作为函数值保存，需同步更新签名。新增 `interrupted` 状态属于非终态。
+- `CreateRunRequest` 支持 `AgenticAgent` 和 `RunOptions`。原有 `Agent` 可继续使用。结构体字面量请按字段名初始化。
+- 输入历史仍由应用维护。每一步在读取完模型消息后结算 usage，包含可能晚于结束原因到达的用量分片。
 
-1. OpenAI 请求未传 `X-Session-ID` / `sessionId` 时，现在每次请求都会获得唯一临时 session。若业务需要连续 session，请显式传 session ID。
-2. `GetRun(sessionID)` 仍只表示当前非终态 run；终态 run 请通过 `RunLookupService.GetRunByID` 查询。
-3. `AfterEventID` 是内部事件游标。协议适配层没有自动把 HTTP `Last-Event-ID` 映射到它，因为一个内部事件可能展开为多个 SSE frame。
-4. lifecycle watcher 默认每个活动 run 每秒读取一次 Redis run metadata，以换取跨实例 cancel/delete 的传播能力。
+## 业务接入检查
 
-## 验证建议
-
-项目 `go.mod` 使用 Go 1.25。建议在 Go 1.25 环境执行：
-
-```bash
-go test ./...
-go test -race ./...
-```
-
-特别关注 Redis Lua/miniredis 测试、并发 run 创建、event stream close/resume、以及业务侧 completion hook 的集成测试。
+- 删除原先依赖运行地址和查询参数的重连逻辑。空 POST 恢复，带正文且上一轮已结束时会发起下一轮。使用相同的协议路径，恢复时可用 `Accept` 指定 SSE 或 JSON。
+- 同步 Chat 和 Responses 遇到人工确认时返回 409 和 `error.code = "run_interrupted"`。向会话管理地址 GET 查询中断，再 POST 答案，最后从原协议地址空 POST 读取结果。
+- 在 `OnStarted` 中保存用户提问，在 `OnCompleted` 中保存完成结果。使用 `LoadLatest` 接入数据库回退。HTTP 停止会移除活动轮，`AfterStop` 只清理对应记录。删除会话会调用 `AfterDelete`。
+- `Config.Model` 会实际传入模型。检查允许使用的模型和[支持的 Chat 参数](openai/README.md)。HTTP 层会检查角色、采样值和已知的能力限制。内联大文件可能需要调高 `Config.MaxBodyBytes`。
+- 多租户项目可配置 `Config.Authorize`。HTTP 查询仅返回协议相关 metadata，内部错误详情留给 Go 调用方。需要业务字段时使用 `GetRunByID` 或终态回调。
+- `CancelRun` 在目标不存在时返回 `ErrRunNotFound`。重复取消仍在保留期内的终态 run 继续成功。模型主动报告取消或失败时，`OnCompleted` 不再执行。

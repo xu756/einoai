@@ -15,6 +15,8 @@ type redisEventStream struct {
 	sessionID string
 	runID     string
 	lastID    string
+	pending   []*RunEvent
+	terminal  bool
 
 	closeMu     sync.Mutex
 	closed      bool
@@ -52,10 +54,21 @@ func (s *redisEventStream) Next(ctx context.Context) (*RunEvent, error) {
 			return nil, err
 		}
 
+		if len(s.pending) > 0 {
+			ev := s.pending[0]
+			s.pending = s.pending[1:]
+			s.lastID = ev.ID
+			return ev, nil
+		}
+
 		// go-redis cannot interrupt an in-flight blocking socket read from a
 		// cancellation-only context. Keep BLOCK bounded so Close is observed
 		// promptly without leaking a reader goroutine or dedicated connection.
-		events, err := s.store.readAfter(readCtx, s.sessionID, s.runID, s.lastID, eventStreamBlockDuration, 1)
+		block := eventStreamBlockDuration
+		if s.terminal {
+			block = -1
+		}
+		events, err := s.store.readAfter(readCtx, s.sessionID, s.runID, s.lastID, block, 64)
 		if err != nil {
 			if s.isClosed() && errors.Is(err, context.Canceled) {
 				return nil, io.EOF
@@ -63,8 +76,11 @@ func (s *redisEventStream) Next(ctx context.Context) (*RunEvent, error) {
 			return nil, err
 		}
 		if len(events) > 0 {
-			s.lastID = events[0].ID
-			return events[0], nil
+			s.pending = events
+			continue
+		}
+		if s.terminal {
+			return nil, io.EOF
 		}
 
 		run, err := s.store.getRun(readCtx, s.sessionID, s.runID)
@@ -74,9 +90,14 @@ func (s *redisEventStream) Next(ctx context.Context) (*RunEvent, error) {
 			}
 			return nil, err
 		}
-		if run == nil || isTerminalRunStatus(run.Status) {
-			return nil, io.EOF
+		if run == nil {
+			// A live subscriber lost the run (for example, StopRun atomically
+			// removed both keys). This is not an ordinary completed stream.
+			return nil, ErrRunNotFound
 		}
+		// The terminal XADD can race with the preceding XREAD timeout. Do
+		// one final non-blocking drain after observing the terminal status.
+		s.terminal = isTerminalRunStatus(run.Status)
 	}
 }
 

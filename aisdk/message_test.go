@@ -1,6 +1,9 @@
 package aisdk
 
 import (
+	"encoding/json"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/cloudwego/eino/schema"
@@ -226,5 +229,31 @@ func TestUsageMetadataClampsDerivedTokenCounts(t *testing.T) {
 	output := got["outputTokenDetails"].(map[string]any)
 	if input["noCacheTokens"] != 0 || output["textTokens"] != 0 {
 		t.Fatalf("negative derived usage leaked: %#v", got)
+	}
+}
+
+func TestRichUIHistory(t *testing.T) {
+	req, err := DecodeCompletionsRequest(strings.NewReader(`{
+  "id":"ui","trigger":"regenerate-message","messageId":"answer",
+  "messages":[{"role":"assistant","id":"answer","metadata":["custom"],"parts":[
+   {"type":"source-document","sourceId":"src","title":"doc","mediaType":"text/plain"},
+   {"type":"dynamic-tool","toolName":"weather","toolCallId":"call","state":"output-denied","input":{"city":"Tokyo"},"approval":{"id":"approve","approved":false,"reason":"declined"}},
+   {"type":"data-result","data":{"a":1}},
+   {"type":"reasoning-file","url":"data:text/plain;base64,YQ==","mediaType":"text/plain"}
+  ]}]}`))
+	if err != nil || req.Trigger != "regenerate-message" || req.MessageID != "answer" {
+		t.Fatal(err, req)
+	}
+	projected, err := ToSchemaMessages(req)
+	if err != nil || len(projected) != 2 || len(projected[0].ToolCalls) != 1 || projected[0].ToolCalls[0].Function.Name != "weather" || !strings.Contains(projected[1].Content, "declined") {
+		t.Fatal(projected, err)
+	}
+	rebuilt := FromSchemaMessages(projected)
+	if !reflect.DeepEqual(rebuilt, req.Messages) {
+		t.Fatalf("rebuilt %#v", rebuilt)
+	}
+	data, _ := json.Marshal(rebuilt)
+	if !strings.Contains(string(data), `"metadata":["custom"]`) {
+		t.Fatalf("lost custom metadata %s", data)
 	}
 }
