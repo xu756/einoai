@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
+	"github.com/xu756/einoai"
 	"github.com/xu756/einoai/agui"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -18,8 +19,11 @@ import (
 // SQLite holds demo business data and public thread messages. Redis
 // owns execution, event cursors and checkpoints. JobID fences late callbacks.
 type threadRow struct {
-	ID              string `gorm:"primaryKey"`
-	Title           string
+	ID    string `gorm:"primaryKey"`
+	Title string
+	// Treat pre-migration titles as manual. New rows explicitly start at default.
+	TitleSource     einoai.TitleSource `gorm:"not null;default:manual"`
+	TitleJobID      string             `gorm:"not null;default:''"`
 	Preview         string
 	Status          string
 	ModelID         string
@@ -97,29 +101,49 @@ func shorten(text string, n int) string {
 	}
 	return string(r)
 }
-func titleOf(messages []types.Message) string {
+func firstUserText(messages []types.Message) string {
 	for _, m := range messages {
 		if m.Role == "user" {
-			if text := messageText(m); text != "" {
-				return shorten(text, 40)
-			}
+			return messageText(m)
 		}
 	}
-	return "新对话"
+	return ""
 }
 
-func (s *historyStore) save(ctx context.Context, job string, detail *agui.Thread, checkStart func() error) error {
+func (s *historyStore) rename(ctx context.Context, id, title string) error {
+	r := s.db.WithContext(ctx).Model(&threadRow{}).Where("id = ?", id).Updates(map[string]any{"title": title, "title_source": einoai.TitleManual})
+	if r.Error == nil && r.RowsAffected == 0 {
+		return einoai.ErrRunNotFound
+	}
+	return r.Error
+}
+
+func (s *historyStore) saveAutoTitle(ctx context.Context, id, job, title string) (bool, error) {
+	// The original job survives follow-up turns, but not a clear and recreate.
+	r := s.db.WithContext(ctx).Model(&threadRow{}).Where("id = ? AND title_job_id = ? AND title_source = ?", id, job, einoai.TitleFallback).
+		UpdateColumns(map[string]any{"title": title, "title_source": einoai.TitleAuto})
+	return r.RowsAffected == 1, r.Error
+}
+
+func (s *historyStore) saveTerminal(ctx context.Context, job string, detail *agui.Thread) error {
+	_, err := s.persist(ctx, job, detail, nil)
+	return err
+}
+
+// Return the first message only to the transaction that claimed its title.
+func (s *historyStore) persist(ctx context.Context, job string, detail *agui.Thread, checkStart func() error) (string, error) {
+	var first string
 	state, err := json.Marshal(detail.State)
 	if err != nil {
-		return err
+		return "", err
 	}
-	row := threadRow{ID: detail.ThreadID, JobID: job, Title: detail.Title,
+	row := threadRow{TitleSource: einoai.TitleDefault, ID: detail.ThreadID, JobID: job, Title: detail.Title,
 		Status: detail.Status, State: state, ModelID: detail.ModelID, ReasoningEffort: detail.ReasoningEffort}
 	messages := make([]messageRow, 0, len(detail.Messages))
 	for i, m := range detail.Messages {
 		data, err := json.Marshal(m)
 		if err != nil {
-			return err
+			return "", err
 		}
 		messages = append(messages, messageRow{ThreadID: row.ID, Position: i, MessageID: m.ID, Role: string(m.Role), Payload: data, SearchText: messageText(m)})
 		if m.Role == "user" || m.Role == "assistant" {
@@ -128,7 +152,7 @@ func (s *historyStore) save(ctx context.Context, job string, detail *agui.Thread
 			}
 		}
 	}
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if checkStart != nil {
 			// Check while holding our single DB connection. A concurrent clear
 			// either runs after this transaction or has already removed the job.
@@ -146,6 +170,16 @@ func (s *historyStore) save(ctx context.Context, job string, detail *agui.Thread
 			if err != nil {
 				return err
 			}
+			if message := firstUserText(detail.Messages); message != "" {
+				claim := tx.Model(&threadRow{}).Where("id = ? AND title_source = ? AND title_job_id = ''", row.ID, einoai.TitleDefault).
+					UpdateColumns(map[string]any{"title": einoai.FallbackTitle(message), "title_source": einoai.TitleFallback, "title_job_id": job})
+				if claim.Error != nil {
+					return claim.Error
+				}
+				if claim.RowsAffected == 1 {
+					first = message
+				}
+			}
 		} else {
 			result := tx.Model(&threadRow{}).Where("id = ? AND job_id = ? AND status = ?", row.ID, job, "streaming").
 				Updates(map[string]any{"state": row.State, "preview": row.Preview, "status": row.Status})
@@ -161,6 +195,10 @@ func (s *historyStore) save(ctx context.Context, job string, detail *agui.Thread
 		}
 		return nil
 	})
+	if err != nil {
+		return "", err
+	}
+	return first, nil
 }
 
 func (s *historyStore) load(ctx context.Context, id string) (*agui.Thread, error) {
@@ -178,7 +216,7 @@ func (s *historyStore) load(ctx context.Context, id string) (*agui.Thread, error
 	if err != nil {
 		return nil, err
 	}
-	thread := &agui.Thread{ThreadID: id, Title: row.Title, Status: row.Status, ModelID: row.ModelID, ReasoningEffort: row.ReasoningEffort, Messages: make([]types.Message, len(rows))}
+	thread := &agui.Thread{ThreadID: id, Title: row.Title, TitleSource: row.TitleSource, Status: row.Status, ModelID: row.ModelID, ReasoningEffort: row.ReasoningEffort, Messages: make([]types.Message, len(rows))}
 	if err = json.Unmarshal(row.State, &thread.State); err != nil {
 		return nil, err
 	}
@@ -208,7 +246,7 @@ func (s *historyStore) list(ctx context.Context, q string) ([]agui.ThreadSummary
 		if r.Status == "streaming" {
 			status = "streaming"
 		}
-		result = append(result, agui.ThreadSummary{ID: r.ID, Title: r.Title, Preview: r.Preview, UpdatedAt: r.UpdatedAt, Status: status, ModelID: r.ModelID, ReasoningEffort: r.ReasoningEffort})
+		result = append(result, agui.ThreadSummary{ID: r.ID, Title: r.Title, TitleSource: r.TitleSource, Preview: r.Preview, UpdatedAt: r.UpdatedAt, Status: status, ModelID: r.ModelID, ReasoningEffort: r.ReasoningEffort})
 	}
 	return result, nil
 }

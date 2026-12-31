@@ -57,6 +57,7 @@ type CreateRunRequest struct {
 	// OnStarted runs once for the worker that acquired this session, before
 	// invoking the agent. An error fails the turn without calling the model.
 	OnStarted    func(context.Context, *RunInfo, []*schema.Message) error
+	AutoTitle    *AutoTitle
 	OnCompleted  OnRunCompleted
 	OnTerminated OnRunTerminated
 }
@@ -124,6 +125,8 @@ type serviceOptions struct {
 	redisTTL            time.Duration
 	interruptTTL        time.Duration
 	runTimeout          time.Duration
+	titleGenerator      TitleGenerator
+	titleTimeout        time.Duration
 	completionErrorHook CompletionErrorHandler
 }
 
@@ -165,6 +168,7 @@ func WithCompletionErrorHandler(handler CompletionErrorHandler) ServiceOption {
 func defaultServiceOptions() serviceOptions {
 	return serviceOptions{
 		redisTTL:     DefaultRedisTTL,
+		titleTimeout: DefaultTitleTimeout,
 		interruptTTL: DefaultInterruptTTL,
 		runTimeout:   DefaultRunTimeout,
 		completionErrorHook: func(_ context.Context, sessionID, runID string, err error) {

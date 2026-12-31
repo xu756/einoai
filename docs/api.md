@@ -1,14 +1,29 @@
 # AG-UI HTTP 接口
 
-前端调用示例与 [ai-chat-config.ts](https://github.com/xu756/ui/blob/main/apps/playground/src/lib/ai-chat-config.ts) 对齐。`httpapi.Config{Prefix: "/api"}` 对应下表路径。`stream` 遵循 [AG-UI HTTP/SSE](https://docs.ag-ui.com/spec/1.0/basic/transports/http-sse) 和 [Interrupt / Resume](https://docs.ag-ui.com/spec/1.0/basic/patterns/interrupt-resume)。线程查询、列表、取消和删除是宿主应用的 HTTP 接口，采用 AG-UI 的消息和状态结构。
+前端调用示例与 [ai-chat-config.ts](https://github.com/xu756/ui/blob/main/apps/playground/src/lib/ai-chat-config.ts) 对齐。`httpapi.Config{Prefix: "/api"}` 对应下表路径。`stream` 遵循 [AG-UI HTTP/SSE](https://docs.ag-ui.com/spec/1.0/basic/transports/http-sse) 和 [Interrupt / Resume](https://docs.ag-ui.com/spec/1.0/basic/patterns/interrupt-resume)。线程查询、列表、重命名、取消和删除是宿主应用的 HTTP 接口，采用 AG-UI 的消息和状态结构。
 
 | 操作 | 请求 | 成功时 |
 | --- | --- | --- |
 | `stream` | `POST /api/agent/run`，提交 `RunAgentInput` | `text/event-stream` |
 | `getThread` | `GET /api/agent/threads/{threadId}` | 活动或中断返回 SSE，已结束返回 JSON |
+| `updateThread` | `PATCH /api/agent/threads/{threadId}` | 提交 `{"title":"销售分析"}`，手动重命名 |
 | `cancelRun` | `POST /api/agent/threads/{threadId}/cancel` | `202 {"ok":true}` |
 | `clearThread` | `DELETE /api/agent/threads/{threadId}` | `202 {"ok":true}` |
 | `listThreads` | `GET /api/agent/threads?q=关键词` | `200`，线程摘要数组，可省略 `q` |
+
+## 会话标题
+
+Gin 示例在详情和列表 JSON 中返回 `title` 与 `titleSource`。`default` 表示暂无可用文本，`fallback` 取首条用户消息的前 20 个字符，`auto` 由生成器写入，`manual` 为手动命名。首条消息与兜底标题在同一事务中保存，重连、重试、后续轮次和人工恢复都不会再次发起生成。
+
+标题写入成功时，仍在运行的原始流可以收到以下 AG-UI 事件。`thread.title.updated` 是应用约定的名称。
+
+```json
+{"type":"CUSTOM","name":"thread.title.updated","value":{"threadId":"thread-42","title":"近三个月销售统计"}}
+```
+
+已结束或已中断的流不会追加通知，下一次 `listThreads` 或已完成线程的 `getThread` 会返回数据库中的标题。客户端应按 `threadId` 更新并保护 `manual` 标题，避免重放时被覆盖。
+
+配置 `httpapi.Config.UpdateThread` 后启用手动改名，沿用 `Authorize` 鉴权。PATCH 只接受 `title`，去除首尾空白后须为 1 至 100 个字符的单行文本。成功返回 `200 {"threadId":"thread-42","title":"销售分析","titleSource":"manual"}`，参数错误返回 400，线程不存在返回 404。生成器只能更新归属原任务的兜底标题。
 
 ## 创建与重试
 

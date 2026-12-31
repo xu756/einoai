@@ -37,6 +37,8 @@ type Config struct {
 	// must scope its query to the authenticated principal in ctx.
 	LoadThread  func(ctx context.Context, threadID string) (*agui.Thread, error)
 	ListThreads func(ctx context.Context, search string) ([]agui.ThreadSummary, error)
+	// UpdateThread enables PATCH for manual titles. Return ErrRunNotFound for missing threads.
+	UpdateThread func(ctx context.Context, threadID, title string) error
 	// LoadLatest returns the latest completed RunResult saved by the application.
 	// Called only for recovery on a Redis miss. Return (nil,nil) for no result.
 	LoadLatest func(ctx context.Context, threadID string) (*einoai.RunResult, error)
@@ -63,6 +65,9 @@ func New(svc einoai.ResumableService, cfg Config) http.Handler {
 	mux.HandleFunc("GET "+base+"/threads", h.listThreads)
 	mux.HandleFunc("GET "+base+"/threads/{threadId}", h.thread(h.getThread))
 	mux.HandleFunc("POST "+base+"/threads/{threadId}/cancel", h.thread(h.cancelRun))
+	if cfg.UpdateThread != nil {
+		mux.HandleFunc("PATCH "+base+"/threads/{threadId}", h.thread(h.updateThread))
+	}
 	mux.HandleFunc("DELETE "+base+"/threads/{threadId}", h.thread(h.clearThread))
 	return http.MaxBytesHandler(mux, cfg.MaxBodyBytes)
 }

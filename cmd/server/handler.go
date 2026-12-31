@@ -17,6 +17,7 @@ import (
 // A different instance can rebind these hooks on a checkpoint resume.
 func withHistory(svc einoai.ResumableService, store *historyStore, cfg httpapi.Config) httpapi.Config {
 	visibility := cfg.Visibility
+	cfg.UpdateThread = store.rename
 	cfg.AfterStop = store.cancel
 	cfg.AfterDelete = store.remove
 	cfg.LoadThread = func(ctx context.Context, id string) (*agui.Thread, error) {
@@ -73,7 +74,7 @@ func withHistory(svc einoai.ResumableService, store *historyStore, cfg httpapi.C
 			if err != nil {
 				return err
 			}
-			return store.save(ctx, run.RunID, detail, nil)
+			return store.saveTerminal(ctx, run.RunID, detail)
 		}
 		if len(in.Resume) > 0 {
 			return nil
@@ -86,7 +87,7 @@ func withHistory(svc einoai.ResumableService, store *historyStore, cfg httpapi.C
 		model, _ := props["modelId"].(string)
 		effort, _ := props["reasoningEffort"].(string)
 		public := in.PublicMessages()
-		title := titleOf(public)
+		title := einoai.FallbackTitle(firstUserText(public))
 		if previous != nil {
 			title = previous.Title
 			if model == "" {
@@ -103,8 +104,10 @@ func withHistory(svc einoai.ResumableService, store *historyStore, cfg httpapi.C
 		input.Messages = public
 		req.InitialEvents = input.Snapshots()
 		detail := &agui.Thread{ThreadID: in.ThreadID, Title: title, State: in.State, ModelID: model, ReasoningEffort: effort, Messages: public, Status: "streaming"}
+		titleTask := &einoai.AutoTitle{Save: store.saveAutoTitle}
+		req.AutoTitle = titleTask
 		req.OnStarted = func(ctx context.Context, run *einoai.RunInfo, _ []*schema.Message) error {
-			return store.save(ctx, run.RunID, detail, func() error {
+			message, err := store.persist(ctx, run.RunID, detail, func() error {
 				active, err := svc.GetRun(ctx, in.ThreadID)
 				if err != nil {
 					return err
@@ -114,6 +117,8 @@ func withHistory(svc einoai.ResumableService, store *historyStore, cfg httpapi.C
 				}
 				return nil
 			})
+			titleTask.FirstMessage = message
+			return err
 		}
 		return nil
 	}
@@ -152,7 +157,7 @@ func (s *historyStore) finish(ctx context.Context, svc einoai.ResumableService, 
 	if err != nil {
 		return err
 	}
-	return s.save(ctx, run.RunID, detail, nil)
+	return s.saveTerminal(ctx, run.RunID, detail)
 }
 
 func restoreActivities(history, current []types.Message) []types.Message {

@@ -105,6 +105,13 @@ func TestConfirmationToolRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer history.Close()
+			var titleCalls atomic.Int32
+			titleDone := make(chan context.Context, 2)
+			title := titleFunc(func(ctx context.Context, message string) (string, error) {
+				titleCalls.Add(1)
+				titleDone <- ctx
+				return "授权确认", nil
+			})
 			connect := func() (http.Handler, *redis.Client) {
 				t.Helper()
 				cfg, err := serverConfig(ctx, history)
@@ -112,7 +119,7 @@ func TestConfirmationToolRoundTrip(t *testing.T) {
 					t.Fatal(err)
 				}
 				db := redis.NewClient(&redis.Options{Addr: cache.Addr()})
-				svc := einoai.NewService(db, einoai.WithRunTimeout(5*time.Second))
+				svc := einoai.NewService(db, einoai.WithRunTimeout(5*time.Second), einoai.WithTitleGenerator(title))
 				return newRouter(svc, withHistory(svc, history, cfg)), db
 			}
 			router, db := connect()
@@ -132,6 +139,12 @@ func TestConfirmationToolRoundTrip(t *testing.T) {
 				return w.Body.String()
 			}
 			first := post(`{"threadId":"s","runId":"r1","messages":[{"id":"question","role":"user","content":"please confirm"}]}`)
+			select {
+			case task := <-titleDone:
+				<-task.Done()
+			case <-ctx.Done():
+				t.Fatal("no title")
+			}
 			db.Close()
 			var last struct {
 				Outcome struct {
@@ -163,7 +176,7 @@ func TestConfirmationToolRoundTrip(t *testing.T) {
 			if retry := post(answer); retry != out || calls.Load() != 2 {
 				t.Fatal(retry, calls.Load())
 			}
-			if replay := post(""); !strings.Contains(replay, `"status":"completed"`) || !strings.Contains(replay, `"role":"tool"`) || !strings.Contains(replay, `"content":"answer"`) {
+			if replay := post(""); titleCalls.Load() != 1 || !strings.Contains(replay, `"title":"授权确认"`) || !strings.Contains(replay, `"status":"completed"`) || !strings.Contains(replay, `"role":"tool"`) || !strings.Contains(replay, `"content":"answer"`) {
 				t.Fatal("different history", replay)
 			}
 		})

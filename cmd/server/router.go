@@ -30,6 +30,9 @@ func mountEino(api *gin.RouterGroup, svc einoai.ResumableService, cfg httpapi.Co
 	api.POST("/agent/run", handle)
 	api.GET("/agent/threads", handle)
 	api.GET("/agent/threads/:threadId", handle)
+	if cfg.UpdateThread != nil {
+		api.PATCH("/agent/threads/:threadId", handle)
+	}
 	api.POST("/agent/threads/:threadId/cancel", handle)
 	api.DELETE("/agent/threads/:threadId", handle)
 }

@@ -1,12 +1,13 @@
 # Gin + Eino + AG-UI 线程示例
 
-这个目录是独立的 Go 模块，`go.mod` 通过 `replace github.com/xu756/einoai => ../..` 引用本地库。示例只提供下列五个业务接口和 `GET /ping` 健康检查。
+这个目录是独立的 Go 模块，`go.mod` 通过 `replace github.com/xu756/einoai => ../..` 引用本地库。示例只提供下列六个业务接口和 `GET /ping` 健康检查。
 
 | 前端回调 | HTTP 请求 | 行为 |
 | --- | --- | --- |
 | `stream` | `POST /api/agent/run` | 启动 Agent 或提交 `resume[]`，返回 AG-UI SSE |
 | `getThread` | `GET /api/agent/threads/:threadId` | 活动时返回 SSE，已结束返回 JSON |
 | `listThreads` | `GET /api/agent/threads?q=天气` | 返回 `AIThreadSummary[]`，可选关键词 |
+| `updateThread` | `PATCH /api/agent/threads/:threadId` | 提交 `{"title":"销售分析"}`，手动重命名 |
 | `cancelRun` | `POST /api/agent/threads/:threadId/cancel` | 中止当前任务，保留已提交的消息 |
 | `clearThread` | `DELETE /api/agent/threads/:threadId` | 删除该线程的 Redis 数据和 SQLite 历史 |
 
@@ -29,9 +30,23 @@ go run .
 | `SQLITE_PATH` | `threads.db`，相对当前工作目录，首次启动自动建表 |
 | `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`MODEL_NAME` | 上游模型密钥、API 基址和模型名 |
 | `OPENAI_PROTOCOL` | `chat` 或 `responses`，仅影响 Eino 模型适配器 |
+| `TITLE_MODEL_NAME` | 留空仅截取首条消息。设置为轻量模型名称后启用 Eino ChatModel 异步命名 |
+| `TITLE_API_KEY`、`TITLE_BASE_URL` | 默认使用 `OPENAI_API_KEY`、`OPENAI_BASE_URL`。标题模型需要支持 Chat Completions，即使主模型选择了 `responses` |
+| `TITLE_TIMEOUT` | 生成及保存合计默认 `5s` |
 | `ENABLE_CONFIRM_TOOL` | `true`，启用 `confirm_action` 和任务创建、删除工具 |
 | `REDIS_ADDR`、`REDIS_PASSWORD`、`REDIS_DB` | 默认连接 `127.0.0.1:6379` 的 DB 1 |
 | `RUN_TIMEOUT`、`INTERRUPT_TTL`、`REDIS_TTL` | 分别为 `10m`、`24h`、`1h` |
+
+## 试用自动标题与重命名
+
+配置标题模型后，首条用户消息的文本会另发给标题模型一次。启动服务后在 Playground 发送第一条消息，查看左侧列表。模型返回较晚时可以刷新列表。侧栏菜单可直接重命名，也可以使用下列命令，把 `demo` 替换为已有线程 ID。
+
+```sh
+curl -X PATCH http://127.0.0.1:8080/api/agent/threads/demo \
+  -H 'Content-Type: application/json' -d '{"title":"我的订单跟进"}'
+```
+
+旧库迁移时将已有标题按手动命名保护。`title_job_id` 记录首条消息对应的内部任务，后续对话不会替换该字段。自动标题写入不会把旧对话移到列表顶部。见 [并发与重连测试](title_test.go)。
 
 ## 小满 · 订单跟进助手
 
@@ -92,4 +107,4 @@ mountEino(router.Group("/api"), svc, cfg)
 // 在 history.Close() 前保持服务运行
 ```
 
-示例默认单用户、本机运行。生产项目应接入业务认证，按用户隔离线程和列表查询，在 `Authorize` 中核验归属，并在后端校验业务操作及审批权限。模型列表、上传、导出、分享和重命名均由宿主项目实现。
+示例默认单用户、本机运行。生产项目应接入业务认证，按用户隔离线程和列表查询，在 `Authorize` 中核验归属，并在后端校验业务操作及审批权限。模型列表、上传、导出和分享均由宿主项目实现。

@@ -45,11 +45,27 @@ func main() {
 	defer func() {
 		_ = rdb.Close()
 	}()
-	svc := einoai.NewService(rdb,
+	opts := []einoai.ServiceOption{
 		einoai.WithRedisTTL(envDuration("REDIS_TTL", einoai.DefaultRedisTTL)),
 		einoai.WithInterruptTTL(envDuration("INTERRUPT_TTL", einoai.DefaultInterruptTTL)),
 		einoai.WithRunTimeout(envDuration("RUN_TIMEOUT", einoai.DefaultRunTimeout)),
-	)
+	}
+	if name := os.Getenv("TITLE_MODEL_NAME"); name != "" {
+		titleModel, err := openaimodel.NewChatModel(context.Background(), &openaimodel.ChatModelConfig{
+			Model:   name,
+			APIKey:  envOr("TITLE_API_KEY", os.Getenv("OPENAI_API_KEY")),
+			BaseURL: envOr("TITLE_BASE_URL", os.Getenv("OPENAI_BASE_URL")),
+		})
+		if err != nil {
+			log.Print("title model unavailable, using first message")
+		} else {
+			opts = append(opts,
+				einoai.WithTitleGenerator(einoai.NewLLMTitleGenerator(titleModel)),
+				einoai.WithTitleTimeout(envDuration("TITLE_TIMEOUT", einoai.DefaultTitleTimeout)),
+			)
+		}
+	}
+	svc := einoai.NewService(rdb, opts...)
 	cfg = withHistory(svc, history, cfg)
 	server := &http.Server{
 		Addr:              envOr("HTTP_ADDR", "127.0.0.1:8080"),

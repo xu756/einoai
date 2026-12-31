@@ -4,10 +4,33 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/xu756/einoai"
 	"github.com/xu756/einoai/agui"
+	"github.com/xu756/einoai/internal/jsonbody"
 )
+
+func (h handler) updateThread(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Title string `json:"title"`
+	}
+	if err := jsonbody.Decode(r.Body, &body, true); err != nil {
+		invalid(w, err)
+		return
+	}
+	title := strings.TrimSpace(body.Title)
+	if title == "" || strings.ContainsAny(title, "\r\n") || utf8.RuneCountInString(title) > einoai.MaxTitleLength {
+		invalid(w, errors.New("expected a non-empty single-line title of at most 100 characters"))
+		return
+	}
+	id := r.PathValue("threadId")
+	if err := h.config.UpdateThread(r.Context(), id, title); err != nil {
+		failure(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"threadId": id, "title": title, "titleSource": einoai.TitleManual})
+}
 
 func (h handler) cancelRun(w http.ResponseWriter, r *http.Request) {
 	threadID := r.PathValue("threadId")

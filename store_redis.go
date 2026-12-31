@@ -339,6 +339,12 @@ func runInfoFromHash(values map[string]string) *RunInfo {
 }
 
 func (s *redisStore) appendEvent(ctx context.Context, ev RunEvent) (*RunEvent, error) {
+	return s.appendForExchange(ctx, ev, "")
+}
+
+// A late background event must not cross a finish, interrupt or resume.
+// Check the exchange and append atomically in the same stream as agent events.
+func (s *redisStore) appendForExchange(ctx context.Context, ev RunEvent, exchange string) (*RunEvent, error) {
 	if ev.CreatedAt.IsZero() {
 		ev.CreatedAt = time.Now()
 	}
@@ -372,6 +378,9 @@ local status = redis.call("HGET", KEYS[1], "status")
 if status == "completed" or status == "cancelled" or status == "failed" then
 	return "__terminal__"
 end
+if ARGV[8] ~= "" and (status ~= "running" or redis.call("HGET", KEYS[1], "exchange_id") ~= ARGV[8] or redis.call("GET", KEYS[3]) ~= ARGV[4]) then
+ return "__terminal__"
+end
 if ARGV[5] ~= "" and (status ~= "running" or redis.call("HEXISTS",KEYS[1],"cp:"..ARGV[4]) == 0 or redis.call("GET",KEYS[3])~=ARGV[4]) then return "__invalid_pause__" end
 local id = redis.call("XADD", KEYS[2], "*", "data", ARGV[1], "ts", ARGV[2])
 if ARGV[5] ~= "" then
@@ -393,7 +402,7 @@ return id
 		runMetaKey(ev.SessionID, ev.RunID),
 		runEventsKey(ev.SessionID, ev.RunID),
 		currentRunKey(ev.SessionID),
-	}, string(body), ev.CreatedAt.UnixMilli(), ttl, ev.RunID, pauseID, pauseJSON, saved).Result()
+	}, string(body), ev.CreatedAt.UnixMilli(), ttl, ev.RunID, pauseID, pauseJSON, saved, exchange).Result()
 	if err != nil {
 		return nil, err
 	}

@@ -14,23 +14,25 @@ import (
 // Thread is an application resource containing public AG-UI messages.
 // It deliberately omits private model input, checkpoints and internal IDs.
 type Thread struct {
-	ThreadID        string          `json:"threadId"`
-	Title           string          `json:"title,omitempty"`
-	ModelID         string          `json:"modelId,omitempty"`
-	ReasoningEffort string          `json:"reasoningEffort,omitempty"`
-	Status          string          `json:"status"`
-	State           any             `json:"state,omitempty"`
-	Messages        []types.Message `json:"messages"`
+	TitleSource     einoai.TitleSource `json:"titleSource,omitempty"`
+	ThreadID        string             `json:"threadId"`
+	Title           string             `json:"title,omitempty"`
+	ModelID         string             `json:"modelId,omitempty"`
+	ReasoningEffort string             `json:"reasoningEffort,omitempty"`
+	Status          string             `json:"status"`
+	State           any                `json:"state,omitempty"`
+	Messages        []types.Message    `json:"messages"`
 }
 
 type ThreadSummary struct {
-	ID              string    `json:"id"`
-	Title           string    `json:"title"`
-	UpdatedAt       time.Time `json:"updatedAt"`
-	ModelID         string    `json:"modelId,omitempty"`
-	ReasoningEffort string    `json:"reasoningEffort,omitempty"`
-	Preview         string    `json:"preview,omitempty"`
-	Status          string    `json:"status"`
+	TitleSource     einoai.TitleSource `json:"titleSource,omitempty"`
+	ID              string             `json:"id"`
+	Title           string             `json:"title"`
+	UpdatedAt       time.Time          `json:"updatedAt"`
+	ModelID         string             `json:"modelId,omitempty"`
+	ReasoningEffort string             `json:"reasoningEffort,omitempty"`
+	Preview         string             `json:"preview,omitempty"`
+	Status          string             `json:"status"`
 }
 
 // ReadThread applies the same visibility and tool rules used for SSE. Pass a

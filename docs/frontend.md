@@ -2,6 +2,8 @@
 
 按 [Gin 示例](../cmd/server/README.md) 启动服务。在 [ui](https://github.com/xu756/ui) 仓库根目录运行 `bun install --frozen-lockfile`、`bun run build:packages` 和 `bun run dev`，打开 [完整对话页](http://localhost:3000/ai)。开发代理默认连接 `http://localhost:8080`。可在 `apps/playground/.env` 里用 `VITE_API_PROXY_TARGET` 指定后端。
 
+`@xu756/ai` 内置处理 [会话标题事件](api.md#会话标题)，自动同步当前标题和侧栏。配置 `TITLE_MODEL_NAME` 后可体验模型命名。重命名使用 `updateThread`，只在用户手动修改时调用。
+
 新建对话后任选一张起始卡片。卡片会发送示例提示词，是否调用工具由所选模型决定。请使用支持工具调用的模型。
 
 | 起始卡片 | Eino 与 Gin | 前端 |

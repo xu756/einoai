@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | `stream` | `POST /api/agent/run` | AG-UI SSE |
 | `getThread` | `GET /api/agent/threads/:threadId` | 运行中和等待审批时为 SSE，结束后为 JSON |
+| `updateThread` | `PATCH /api/agent/threads/:threadId` | 提交 `{"title":"销售分析"}`，手动重命名 |
 | `cancelRun` | `POST /api/agent/threads/:threadId/cancel` | 取消当前任务，保留线程 |
 | `clearThread` | `DELETE /api/agent/threads/:threadId` | 清除 Redis 运行数据和 SQLite 记录 |
 | `listThreads` | `GET /api/agent/threads?q=关键词` | 按更新时间倒序的 JSON 数组 |
@@ -34,7 +35,7 @@ curl -N "$url" -H 'Content-Type: application/json' \
 curl -N http://127.0.0.1:8080/api/agent/threads/demo
 ```
 
-页面断开后，服务端继续执行 Agent。GET 返回的 `Content-Type` 决定前端应读取 SSE 或 JSON。重连可选携带 `Last-Event-ID` 和 `X-Run-ID`，全量重建只需要线程路径。`stream` 的请求和事件使用 AG-UI 标准。其他四个接口是配合前端的应用层线程管理接口。
+页面断开后，服务端继续执行 Agent。GET 返回的 `Content-Type` 决定前端应读取 SSE 或 JSON。重连可选携带 `Last-Event-ID` 和 `X-Run-ID`，全量重建只需要线程路径。`stream` 的请求和事件使用 AG-UI 标准。其他五个接口是配合前端的应用层线程管理接口。
 
 ## 在项目中接入 Eino
 
@@ -64,6 +65,21 @@ func agentHandler(db *redis.Client, agent adk.Agent, check func(*http.Request, s
 ```
 
 先由业务中间件认证用户，再用 `Authorize` 核对会话归属。首次请求可由业务系统分配全局唯一的 `threadId`。会话 ID 本身无法证明访问权限。多轮对话由前端发送累计消息。根模块不依赖 GORM。需要长期查询和线程列表时，参考 [handler.go](cmd/server/handler.go) 绑定业务存储。
+
+## 自动命名会话
+
+[示例](cmd/server/handler.go) 在第一条用户消息落库时保存 `einoai.FallbackTitle(message)`，默认取前 20 个字符。要开启异步命名，在 `cmd/server/.env` 设置 `TITLE_MODEL_NAME`。自建服务可以传入独立的 Eino `model.BaseChatModel`、复用基础模型或实现 [TitleGenerator](title.go)。
+
+```go
+svc := einoai.NewService(db,
+    einoai.WithTitleGenerator(einoai.NewLLMTitleGenerator(titleModel)),
+    einoai.WithTitleTimeout(5*time.Second),
+)
+```
+
+业务库掌握线程的创建和改名记录。接入自定义存储时，在 `Configure` 中为每个新请求创建 `req.AutoTitle = &einoai.AutoTitle{Save: store.saveAutoTitle}`。在 `OnStarted` 中和首条消息一起原子写入兜底标题及生成任务 ID，只有首次写入成功才填写该任务的 `FirstMessage`。`Save(ctx, threadID, runID, title)` 按原任务 ID 和标题来源条件更新，返回 `(是否写入, 错误)`。参考 [SQLite 实现](cmd/server/history.go)。
+
+后台任务独立于 Agent 和浏览器连接。写入成功且原执行仍在运行时，前端收到 [CUSTOM 标题通知](docs/api.md#会话标题)。任务超时或生成失败保留兜底标题。后台任务在进程内运行，进程退出后不会补跑。
 
 ## 复用选择和确认工具
 

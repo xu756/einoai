@@ -68,7 +68,7 @@ func requestThread(t *testing.T, h http.Handler, method, path, body string, stat
 	}
 	return w.Body.String()
 }
-func sampleRouter(t *testing.T, cache *miniredis.Miniredis, path string) (http.Handler, *historyStore) {
+func sampleRouter(t *testing.T, cache *miniredis.Miniredis, path string, options ...einoai.ServiceOption) (http.Handler, *historyStore) {
 	t.Helper()
 	db := redis.NewClient(&redis.Options{Addr: cache.Addr()})
 	t.Cleanup(func() { db.Close() })
@@ -77,7 +77,7 @@ func sampleRouter(t *testing.T, cache *miniredis.Miniredis, path string) (http.H
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	svc := einoai.NewService(db, einoai.WithRunTimeout(10*time.Second))
+	svc := einoai.NewService(db, append([]einoai.ServiceOption{einoai.WithRunTimeout(10 * time.Second)}, options...)...)
 	return newRouter(svc, withHistory(svc, store, httpapi.Config{Agent: sampleAgent{}})), store
 }
 
@@ -127,7 +127,7 @@ func TestThreadHistorySearchAndClear(t *testing.T) {
 	}
 	requestThread(t, h, "DELETE", threadBase+"/t", "", 202)
 	requestThread(t, h, "GET", threadBase+"/t", "", 404)
-	if err := store.save(t.Context(), "stale", &agui.Thread{ThreadID: "t", Status: "completed"}, nil); err != nil {
+	if err := store.saveTerminal(t.Context(), "stale", &agui.Thread{ThreadID: "t", Status: "completed"}); err != nil {
 		t.Fatal(err)
 	}
 	if result := get(threadBase); strings.Contains(result, `"id":"t"`) || !strings.Contains(result, `"id":"other"`) {

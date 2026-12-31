@@ -27,6 +27,8 @@ type service struct {
 	store               *redisStore
 	runTimeout          time.Duration
 	interruptTTL        time.Duration
+	titleGenerator      TitleGenerator
+	titleTimeout        time.Duration
 	completionErrorHook CompletionErrorHandler
 
 	runMu       sync.Mutex
@@ -43,6 +45,8 @@ var (
 
 func newService(db *redis.Client, opts serviceOptions) *service {
 	return &service{
+		titleGenerator:      opts.titleGenerator,
+		titleTimeout:        opts.titleTimeout,
 		store:               newRedisStore(db, opts.redisTTL),
 		runTimeout:          opts.runTimeout,
 		interruptTTL:        opts.interruptTTL,
@@ -358,6 +362,7 @@ func (s *service) startWorker(ctx, persistCtx context.Context, run *RunInfo, req
 		if err := req.OnStarted(ctx, started, cloneMessages(req.Messages)); err != nil {
 			return err
 		}
+		s.startTitle(ctx, started, req.AutoTitle)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
