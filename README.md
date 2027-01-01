@@ -13,9 +13,21 @@
 | `clearThread` | `DELETE /api/agent/threads/:threadId` | 清除 Redis 运行数据和 SQLite 记录 |
 | `listThreads` | `GET /api/agent/threads?q=关键词` | 按更新时间倒序的 JSON 数组 |
 
-## 可选的 OpenUI 生成式卡片
+## 默认启用 OpenUI、选择和确认
 
-[OpenUITool](openui.go) 通过 AG-UI Activity 向前端发送 OpenUI Lang。只在需要卡片的 Agent 上注册，默认不增加模型调用。前端在 `@xu756/ai/generative` 选择组件库和渲染器。示例包含服务器趋势、订单汇总和查单表单，见 [Gin 接入](cmd/server/README.md#openui) 和 [前端配置](docs/frontend.md)。
+用 [einoai.NewChatModelAgent](chat_agent.go) 构建 Eino Agent。使用原有的 ADK 配置，`ToolsConfig` 只放业务工具。Chat 和 Responses 模型均可用，返回值仍是 Eino 的 Agent。
+
+```go
+agent, err := einoai.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
+    Name: "assistant",
+    Model: llm,
+    Instruction: "你是值班助手。数据以查询结果为准。",
+})
+```
+
+构造函数自动加入 `render_ui`、`ask_user` 和 `confirm_action`。迁移时删除手动注册的同名工具。要关闭或自行实现某一项，可传 `einoai.WithoutOpenUI()`、`einoai.WithoutAskUser()` 或 `einoai.WithoutConfirmAction()`。已有的第三方 Agent 可继续传给 `httpapi.Config`，服务不会修改它的工具和指令。
+
+`@xu756/ai` 自动把当前组件签名放入 AG-UI `context`。Go 包维护固定的语法和权限规则，前端新增组件后无需同步提示词或重编译后端。只有需要新数据或操作时才增加业务工具。见 [Gin 示例](cmd/server/README.md#openui) 和 [前端配置](docs/frontend.md)。
 
 ## 先跑一次
 
@@ -87,19 +99,7 @@ svc := einoai.NewService(db,
 
 ## 复用选择和确认工具
 
-根包提供 [两个 Eino 工具](interaction.go)。业务项目按需加入已有 Agent 的 `ToolsConfig.ToolsNodeConfig.Tools`，无需复制 Gin 示例。
-
-```go
-func interactionTools() ([]tool.BaseTool, error) {
-    ask, err := einoai.AskUserTool()
-    if err != nil { return nil, err }
-    confirm, err := einoai.ConfirmActionTool()
-    if err != nil { return nil, err }
-    return []tool.BaseTool{ask, confirm}, nil
-}
-```
-
-`tool` 来自 `github.com/cloudwego/eino/components/tool`。这两个工具共享 Redis 检查点机制。`@xu756/ai` 根据 AG-UI 中断直接展示问题，无需在前端声明同名工具，也无需为显示问题公开工具调用参数和结果。
+`NewChatModelAgent` 默认注册[两个交互工具](interaction.go)。直接使用 ADK 自建 Agent 时，也可以单独调用 `einoai.AskUserTool()` 和 `einoai.ConfirmActionTool()`。这两个工具共享 Redis 检查点机制。`@xu756/ai` 根据 AG-UI 中断直接展示问题，无需在前端声明同名工具，也无需为显示问题公开工具调用参数和结果。
 
 | 工具 | 参数 | 作用 |
 | --- | --- | --- |

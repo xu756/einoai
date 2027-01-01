@@ -51,25 +51,19 @@ curl -X PATCH http://127.0.0.1:8080/api/agent/threads/demo \
 
 ## OpenUI
 
-在 [Playground](../../docs/frontend.md) 进入 `/ai`。这个电商值班台使用固定的 shadcn Chat 和可选的 OpenUI 卡片，不增加 HTTP 路由。先试“服务器资源看板”，再试“生成交接简报”和“填表查订单”。
+在 [Playground](../../docs/frontend.md) 进入 `/ai`。这个电商值班台使用shadcn Chat 和默认启用的 OpenUI 卡片，不增加 HTTP 路由。先试“服务器资源看板”，再试“生成交接简报”和“填表查订单”。
 
 | 请求 | 数据来源 | 交互 |
 | --- | --- | --- |
 | 巡检 web-01 或 db-01 | `get_server_metrics` 返回最近六个时点的模拟数据，不连接真实服务器 | 指标、双折线图和追问按钮 |
 | 生成订单交接简报 | `build_report` 按状态汇总订单，只统计当前对话的跟进任务 | Activity 进度和 OpenUI 表格 |
-| 填表查订单 | OpenUI `Form` 将订单号作为一条普通用户消息提交 | `lookup_order` 查库，固定组件展示结果 |
+| 填表查订单 | OpenUI `Form` 将订单号作为一条普通用户消息提交 | `lookup_order` 查库，OpenUI 展示结果 |
 
-[Agent 初始化](main.go) 把 `einoai.OpenUITool[M]()` 加入工具列表，`M` 与当前 Eino 模型一致。模型根据查询结果生成 `render_ui(source, fallback)`。完整参数抵达后，工具发送 `activityType=openui` 的 `ACTIVITY_SNAPSHOT`，原始调用不进入公开工具列表。`source` 是 OpenUI Lang，`fallback` 是渲染失败时的替代文字。自定义流式 Agent 可以先发送 `einoai.OpenUIContent.Snapshot(id)`，再用 `Delta(id)` 替换累计源码和摘要。相同 ID 合并为一张历史卡片。没有单独的 OpenUI 服务或 Go 解析器。
+[Agent 初始化](main.go) 通过 `einoai.NewChatModelAgent` 注册内置工具。项目只维护查询、写入和展示需求。天气演示专用组件，订单和任务由模型调用 `render_ui(source, fallback)` 组织展示。`source` 使用 OpenUI Lang，`fallback` 是卡片无法渲染时的文字摘要。
 
-[openui.txt](openui.txt) 来自前端实际注册的组件。更新组件签名时，从同级的 `ui` 仓库根目录执行以下命令，随后重新构建 Gin 服务。
+`@xu756/ai` 从当前 OpenUI 组件库生成签名，随新一轮 AG-UI `context` 发送。组件签名属于用户侧数据，不会写入系统提示词、会话标题或公开历史。前端更新组件后直接部署即可。无清单的客户端只建议模型用基础的 `Card` 和 `Text`。要禁用生成式卡片，可设置 `ENABLE_OPENUI=false`，并在前端配置 `openUI: false`。
 
-```sh
-bun install --frozen-lockfile
-bun run build:packages
-cp packages/ai/dist/generative/openui.txt ../einoai/cmd/server/openui.txt
-```
-
-未配置前端插件时，在 Gin 设置 `ENABLE_OPENUI=false`。通用包只有显式注册工具时才启用此能力。卡片内容由模型组织，精确数值请以工具返回和数据库为准。不要把选择、表单、卡片追问或模型输出作为写操作的授权凭据。
+`render_ui` 收到完整参数后发送 `ACTIVITY_SNAPSHOT`，原始工具调用保持私有。[交接进度](demo.go) 演示如何用 `einoai.OpenUIContent.Snapshot(id)` 和 `Delta(id)` 持续刷新同一张卡片。前端按 `messageId` 合并更新。卡片的追问和表单只能提交普通消息，均不能代替审批。
 
 ## 小满 · 异常订单跟进
 
@@ -107,7 +101,7 @@ curl -N "$base/run" -H 'Content-Type: application/json' \
 curl -N "$base/threads/approval"
 ```
 
-[demo.go](demo.go) 直接注册根包的 `einoai.AskUserTool()` 和 `einoai.ConfirmActionTool()`。两个交互组件只在等待答复时显示，点击提交后立即消失，重放历史也不会出现旧按钮。业务工具在 [tasks.go](tasks.go) 里调用 `einoai.Confirm` 绑定核验过的操作和记录，创建或删除前无需再单独调用 `confirm_action`。请求示例见[人工恢复](../../docs/api.md#人工恢复)。
+[公共构造函数](../../chat_agent.go) 默认启用选择与确认。两个交互组件只在等待答复时显示，点击提交后立即消失，重放历史也不会出现旧按钮。业务工具在 [tasks.go](tasks.go) 里调用 `einoai.Confirm` 绑定核验过的操作和记录，创建或删除前无需再单独调用 `confirm_action`。请求示例见[人工恢复](../../docs/api.md#人工恢复)。
 
 是否发起工具调用取决于模型。可以执行 `go test -v ./...` 用本地模拟模型验证工具回传、卡片、通知、审批、断线、取消和历史存取，无需模型密钥。
 

@@ -2,13 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/cloudwego/eino/compose"
 	"github.com/xu756/einoai"
 	"gorm.io/gorm"
 )
@@ -41,7 +42,7 @@ func emit[M adk.MessageType](ctx context.Context, event einoai.UIEvent) error {
 	return adk.TypedSendEvent(ctx, &adk.TypedAgentEvent[M]{Output: &adk.TypedAgentOutput[M]{CustomizedOutput: event}})
 }
 
-func demoTools[M adk.MessageType](db *gorm.DB, confirm bool) ([]tool.BaseTool, error) {
+func demoTools[M adk.MessageType](db *gorm.DB, confirm, visual bool) ([]tool.BaseTool, error) {
 	weather, err := weatherTool()
 	if err != nil {
 		return nil, err
@@ -66,16 +67,22 @@ func demoTools[M adk.MessageType](db *gorm.DB, confirm bool) ([]tool.BaseTool, e
 		if err != nil {
 			return nil, err
 		}
-		id := "report_" + compose.GetToolCallID(ctx)
-		if err := emit[M](ctx, einoai.UIEvent{"type": "ACTIVITY_SNAPSHOT", "messageId": id, "activityType": "report_progress", "content": map[string]any{"percent": 0, "label": "正在统计订单"}}); err != nil {
-			return nil, err
+		id := "report_" + rand.Text()
+		update := func(percent int, label string) error {
+			if !visual {
+				return nil
+			}
+			card := einoai.OpenUIContent{
+				Source:   fmt.Sprintf(`root = Card("交接简报", [Progress(%q, %d)])`, label, percent),
+				Fallback: label,
+			}
+			if percent == 0 {
+				return emit[M](ctx, card.Snapshot(id))
+			}
+			return emit[M](ctx, card.Delta(id))
 		}
-		update := func(percent int, label string, count int64) error {
-			return emit[M](ctx, einoai.UIEvent{"type": "ACTIVITY_DELTA", "messageId": id, "activityType": "report_progress", "patch": []map[string]any{
-				{"op": "replace", "path": "/percent", "value": percent},
-				{"op": "replace", "path": "/label", "value": label},
-				{"op": "add", "path": "/count", "value": count},
-			}})
+		if err := update(0, "正在统计订单"); err != nil {
+			return nil, err
 		}
 		var summary handover
 		tx := db.WithContext(ctx)
@@ -86,13 +93,13 @@ func demoTools[M adk.MessageType](db *gorm.DB, confirm bool) ([]tool.BaseTool, e
 		for _, row := range summary.Orders {
 			total += row.Count
 		}
-		if err := update(60, "正在核对本对话的跟进任务", total); err != nil {
+		if err := update(60, "正在核对本对话的跟进任务"); err != nil {
 			return nil, err
 		}
 		if err := tx.Model(&followUpTask{}).Where("thread_id = ?", thread).Count(&summary.Tasks).Error; err != nil {
 			return nil, err
 		}
-		return &summary, update(100, "交接数据已汇总", total)
+		return &summary, update(100, fmt.Sprintf("已汇总 %d 笔订单", total))
 	})
 	if err != nil {
 		return nil, err
@@ -113,16 +120,8 @@ func demoTools[M adk.MessageType](db *gorm.DB, confirm bool) ([]tool.BaseTool, e
 	if err != nil {
 		return nil, err
 	}
-	ask, err := einoai.AskUserTool()
-	if err != nil {
-		return nil, err
-	}
-	list := []tool.BaseTool{order, tasks, ask, weather, report, notify, monitor}
+	list := []tool.BaseTool{order, tasks, weather, report, notify, monitor}
 	if confirm {
-		approval, err := einoai.ConfirmActionTool()
-		if err != nil {
-			return nil, err
-		}
 		create, err := createTaskTool(db)
 		if err != nil {
 			return nil, err
@@ -131,7 +130,7 @@ func demoTools[M adk.MessageType](db *gorm.DB, confirm bool) ([]tool.BaseTool, e
 		if err != nil {
 			return nil, err
 		}
-		list = append(list, approval, create, remove)
+		list = append(list, create, remove)
 	}
 	return list, nil
 }

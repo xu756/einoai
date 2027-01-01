@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/cloudwego/eino-ext/components/model/agenticopenai"
@@ -107,33 +106,28 @@ func serverConfig(ctx context.Context, history *historyStore) (httpapi.Config, e
 }
 
 func demoAgent[M adk.MessageType](ctx context.Context, llm model.BaseModel[M], history *historyStore, confirm bool) (*adk.TypedChatModelAgent[M], error) {
-	list, err := demoTools[M](history.db, confirm)
+	visual := envOr("ENABLE_OPENUI", "true") == "true"
+	list, err := demoTools[M](history.db, confirm, visual)
 	if err != nil {
 		return nil, err
 	}
 	instruction := demoInstruction
-	if envOr("ENABLE_OPENUI", "true") == "true" {
-		render, err := einoai.OpenUITool[M]()
-		if err != nil {
-			return nil, err
-		}
-		list = append(list, render)
-		// Chat's default input formatter treats braces in the generated
-		// syntax guide as session placeholders. Responses uses literal text.
-		prompt := openUIPrompt
-		var zero M
-		if _, chat := any(zero).(*schema.Message); chat {
-			prompt = strings.NewReplacer("{", "{{", "}", "}}").Replace(prompt)
-		}
-		instruction += visualInstruction + prompt
+	var opts []einoai.AgentOption
+	if visual {
+		instruction += visualInstruction
+	} else {
+		opts = append(opts, einoai.WithoutOpenUI())
 	}
-	return adk.NewTypedChatModelAgent(ctx, &adk.TypedChatModelAgentConfig[M]{
+	if !confirm {
+		opts = append(opts, einoai.WithoutConfirmAction())
+	}
+	return einoai.NewChatModelAgent(ctx, &adk.TypedChatModelAgentConfig[M]{
 		Name:        "assistant",
 		Model:       llm,
 		Instruction: instruction,
 		ToolsConfig: adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: list}},
 		Handlers:    []adk.TypedChatModelAgentMiddleware[M]{&agui.FrontendTools[M]{Names: browserTools}},
-	})
+	}, opts...)
 }
 
 func envOr(key string, fallback string) string {
