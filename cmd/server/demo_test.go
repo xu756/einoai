@@ -21,10 +21,13 @@ func TestPlaygroundExamples(t *testing.T) {
 		{"chat", "get_browser_timezone", "{}", nil},
 		{"responses", "get_browser_location", "{}", nil},
 		{"chat", "lookup_order", `{"id":"A1001"}`, []string{"机械键盘", "已发货"}},
+		{"chat", "get_server_metrics", `{"host":"web-01"}`, []string{"cpuPercent", "memoryPercent", "76", "45"}},
+		{"responses", "render_ui", `{"source":"root = Card(\"值班看板\", [Text(\"模拟数据\")])","fallback":"仅示例"}`, []string{"ACTIVITY_SNAPSHOT", `"activityType":"openui"`, "值班看板"}},
+		{"chat", "render_ui", `{"source":"root = Card(\"值班看板\", [Text(\"模拟数据\")])","fallback":"仅示例"}`, []string{"ACTIVITY_SNAPSHOT", `"activityType":"openui"`, "值班看板"}},
 		{"chat", "build_report", "{}", []string{"ACTIVITY_SNAPSHOT", "ACTIVITY_DELTA", `"patch":`}},
 		{"responses", "notify_threads", "{}", []string{`"name":"toast"`, `"name":"refresh_threads"`}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.protocol+"/"+tc.name, func(t *testing.T) {
 			var count atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				data, _ := io.ReadAll(r.Body)
@@ -35,6 +38,9 @@ func TestPlaygroundExamples(t *testing.T) {
 						if strings.Count(body, `"name":"`+name+`"`) != 1 {
 							t.Errorf("missing or duplicate tool %s: %s", name, body)
 						}
+					}
+					if !strings.Contains(body, "objects ({...})") || strings.Count(body, `"name":"render_ui"`) != 1 {
+						t.Errorf("missing OpenUI instructions or tool: %s", body)
 					}
 					if strings.Contains(body, "blocked_tool") || strings.Contains(body, "shadow") {
 						t.Error("unexpected client declaration", body)
@@ -48,6 +54,7 @@ func TestPlaygroundExamples(t *testing.T) {
 				writeAnswer(w, tc.protocol)
 			}))
 			defer upstream.Close()
+			t.Setenv("ENABLE_OPENUI", "true")
 			t.Setenv("OPENAI_PROTOCOL", tc.protocol)
 			t.Setenv("OPENAI_BASE_URL", upstream.URL+"/v1")
 			t.Setenv("OPENAI_API_KEY", "test")
@@ -98,8 +105,11 @@ func TestPlaygroundExamples(t *testing.T) {
 				t.Fatalf("got %d model calls", count.Load())
 			}
 			detail := requestThread(t, router, "GET", threadBase+"/demo", "", 200)
-			if tc.name == "build_report" && (!strings.Contains(detail, `"percent":100`) || !strings.Contains(detail, `"count":1`)) {
+			if tc.name == "build_report" && (!strings.Contains(detail, `"percent":100`) || !strings.Contains(detail, `"count":5`)) {
 				t.Fatal(detail)
+			}
+			if tc.name == "render_ui" && (!strings.Contains(detail, `"role":"activity"`) || !strings.Contains(detail, "值班看板") || strings.Contains(first, `"toolCallName":"render_ui"`) || strings.Contains(detail, `"name":"render_ui"`)) {
+				t.Fatal(first, detail)
 			}
 			if strings.Contains(detail, "refresh_threads") {
 				t.Fatal("persisted notification in history", detail)

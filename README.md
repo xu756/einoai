@@ -13,6 +13,10 @@
 | `clearThread` | `DELETE /api/agent/threads/:threadId` | 清除 Redis 运行数据和 SQLite 记录 |
 | `listThreads` | `GET /api/agent/threads?q=关键词` | 按更新时间倒序的 JSON 数组 |
 
+## 可选的 OpenUI 生成式卡片
+
+[OpenUITool](openui.go) 通过 AG-UI Activity 向前端发送 OpenUI Lang。只在需要卡片的 Agent 上注册，默认不增加模型调用。前端在 `@xu756/ai/generative` 选择组件库和渲染器。示例包含服务器趋势、订单汇总和查单表单，见 [Gin 接入](cmd/server/README.md#openui) 和 [前端配置](docs/frontend.md)。
+
 ## 先跑一次
 
 Gin 示例需要 Go 1.25 及以上、CGO 和 C 编译器、可连接的 Redis 和模型服务。`cmd/server` 有独立的 `go.mod`，通过 `replace` 引用本地根模块。

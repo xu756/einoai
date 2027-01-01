@@ -64,7 +64,14 @@ func openHistory(path string) (*historyStore, error) {
 		conn.Close()
 		return nil, err
 	}
-	if err := db.FirstOrCreate(&demoOrder{ID: "A1001", Item: "机械键盘", Status: "已发货"}, "id = ?", "A1001").Error; err != nil {
+	orders := []demoOrder{
+		{ID: "A1001", Item: "机械键盘", Status: "已发货"},
+		{ID: "A1002", Item: "显示器", Status: "物流异常"},
+		{ID: "A1003", Item: "扩展坞", Status: "待发货"},
+		{ID: "A1004", Item: "耳机", Status: "已发货"},
+		{ID: "A1005", Item: "鼠标", Status: "已签收"},
+	}
+	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&orders).Error; err != nil {
 		_ = conn.Close()
 		return nil, err
 	}

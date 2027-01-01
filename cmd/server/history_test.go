@@ -190,12 +190,16 @@ func TestCancelThreadAfterReconnect(t *testing.T) {
 }
 
 func TestWeatherTool(t *testing.T) {
+	t.Setenv("ENABLE_OPENUI", "false")
 	calls := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		calls++
 		w.Header().Set("Content-Type", "text/event-stream")
 		if calls == 1 {
+			if strings.Contains(string(body), "render_ui") || strings.Contains(string(body), "OpenUI Lang") {
+				t.Error("disabled OpenUI tool or prompt sent to model")
+			}
 			if strings.Count(string(body), `"name":"get_weather"`) != 1 || strings.Count(string(body), `"name":"confirm_action"`) != 1 {
 				t.Error(string(body))
 			}

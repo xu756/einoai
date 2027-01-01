@@ -33,6 +33,7 @@ go run .
 | `TITLE_MODEL_NAME` | 留空仅截取首条消息。设置为轻量模型名称后启用 Eino ChatModel 异步命名 |
 | `TITLE_API_KEY`、`TITLE_BASE_URL` | 默认使用 `OPENAI_API_KEY`、`OPENAI_BASE_URL`。标题模型需要支持 Chat Completions，即使主模型选择了 `responses` |
 | `TITLE_TIMEOUT` | 生成及保存合计默认 `5s` |
+| `ENABLE_OPENUI` | `true`，注册 `render_ui` 和生成式 UI 提示词。设为 `false` 时保留普通查询和 Markdown |
 | `ENABLE_CONFIRM_TOOL` | `true`，启用 `confirm_action` 和任务创建、删除工具 |
 | `REDIS_ADDR`、`REDIS_PASSWORD`、`REDIS_DB` | 默认连接 `127.0.0.1:6379` 的 DB 1 |
 | `RUN_TIMEOUT`、`INTERRUPT_TTL`、`REDIS_TTL` | 分别为 `10m`、`24h`、`1h` |
@@ -48,9 +49,31 @@ curl -X PATCH http://127.0.0.1:8080/api/agent/threads/demo \
 
 旧库迁移时将已有标题按手动命名保护。`title_job_id` 记录首条消息对应的内部任务，后续对话不会替换该字段。自动标题写入不会把旧对话移到列表顶部。见 [并发与重连测试](title_test.go)。
 
-## 小满 · 订单跟进助手
+## OpenUI
 
-在 [Playground](../../docs/frontend.md) 的 `/ai` 里点击“跟进订单 A1001”，或直接发送“查一下 A1001，再让我选跟进内容，确认后建任务”。模型会根据输入选择工具。示例默认开启 `ENABLE_CONFIRM_TOOL`，关闭后不注册写入工具。
+在 [Playground](../../docs/frontend.md) 进入 `/ai`。这个电商值班台使用固定的 shadcn Chat 和可选的 OpenUI 卡片，不增加 HTTP 路由。先试“服务器资源看板”，再试“生成交接简报”和“填表查订单”。
+
+| 请求 | 数据来源 | 交互 |
+| --- | --- | --- |
+| 巡检 web-01 或 db-01 | `get_server_metrics` 返回最近六个时点的模拟数据，不连接真实服务器 | 指标、双折线图和追问按钮 |
+| 生成订单交接简报 | `build_report` 按状态汇总订单，只统计当前对话的跟进任务 | Activity 进度和 OpenUI 表格 |
+| 填表查订单 | OpenUI `Form` 将订单号作为一条普通用户消息提交 | `lookup_order` 查库，固定组件展示结果 |
+
+[Agent 初始化](main.go) 把 `einoai.OpenUITool[M]()` 加入工具列表，`M` 与当前 Eino 模型一致。模型根据查询结果生成 `render_ui(source, fallback)`。完整参数抵达后，工具发送 `activityType=openui` 的 `ACTIVITY_SNAPSHOT`，原始调用不进入公开工具列表。`source` 是 OpenUI Lang，`fallback` 是渲染失败时的替代文字。自定义流式 Agent 可以先发送 `einoai.OpenUIContent.Snapshot(id)`，再用 `Delta(id)` 替换累计源码和摘要。相同 ID 合并为一张历史卡片。没有单独的 OpenUI 服务或 Go 解析器。
+
+[openui.txt](openui.txt) 来自前端实际注册的组件。更新组件签名时，从同级的 `ui` 仓库根目录执行以下命令，随后重新构建 Gin 服务。
+
+```sh
+bun install --frozen-lockfile
+bun run build:packages
+cp packages/ai/dist/generative/openui.txt ../einoai/cmd/server/openui.txt
+```
+
+未配置前端插件时，在 Gin 设置 `ENABLE_OPENUI=false`。通用包只有显式注册工具时才启用此能力。卡片内容由模型组织，精确数值请以工具返回和数据库为准。不要把选择、表单、卡片追问或模型输出作为写操作的授权凭据。
+
+## 小满 · 异常订单跟进
+
+点击“跟进异常订单”，或发送“查询 A1002，先让我选跟进内容，再确认是否创建”。示例默认开启 `ENABLE_CONFIRM_TOOL`，关闭后不注册写入工具。
 
 | 目的 | 后端工具 | 结果 |
 | --- | --- | --- |
@@ -66,7 +89,7 @@ curl -X PATCH http://127.0.0.1:8080/api/agent/threads/demo \
 
 ## Playground 联调
 
-按[前端接入指南](../../docs/frontend.md)打开 `/ai`，在新对话中选择天气、订单、审批、时区、定位、动态报告或通知。订单查询会读取 SQLite 自动创建的 `demo_orders` 表和示例记录 `A1001`。报告为演示进度加入了短暂延时。通知只刷新界面，不删除或修改对话。
+按[前端接入指南](../../docs/frontend.md)打开 `/ai`，在新对话中选择天气、订单、审批、时区、定位、动态报告或通知。订单查询会读取 SQLite 自动创建的 `demo_orders` 表和示例记录 `A1001` 至 `A1005`，重启时不覆盖已有订单。通知只刷新界面，不删除或修改对话。
 
 浏览器声明 `get_browser_timezone`、`get_browser_location`。Gin 按 [browserTools](demo.go) 放行名称，Eino 通过 [FrontendTools](../../agui/frontend.go) 将调用交回客户端。下面的 curl 只用服务端天气工具，所以可以省略浏览器声明。
 

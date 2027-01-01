@@ -8,19 +8,25 @@
 
 | 起始卡片 | Eino 与 Gin | 前端 |
 | --- | --- | --- |
-| 跟进订单 A1001 | 查单后由 `ask_user` 收集意向，`create_task` 内部请求批准 | 选择事项，再确认创建 |
+| 服务器资源看板 | `get_server_metrics` 查询模拟数据，`render_ui` 发送 OpenUI Lang | `@xu756/ai/generative` 显示指标、趋势和追问 |
+| 生成交接简报 | `build_report` 按状态统计订单及本对话任务，`render_ui` 生成表格 | `report_progress` 更新进度，`openui` 显示结果 |
+| 填表查订单 | `render_ui` 提供查询条件表单，`lookup_order` 核实订单 | 点击提交后才发送普通用户消息 |
+| 跟进异常订单 | 查单后由 `ask_user` 收集意向，`create_task` 内部请求批准 | 选择事项，再确认创建 |
 | 查看跟进任务 | `list_tasks` 查询当前对话中的记录 | 从任务列表申请删除，再核对内容并确认 |
 | 选择跟进方案 | `ask_user` 只收集答案，允许填写其他内容 | `resume` 提交字符串或取消运行 |
 | 天气卡片 | `get_weather` 返回模拟天气 | `toolRenderers.get_weather` 显示温度、湿度和风速 |
-| 订单查询 | `lookup_order` 按订单号查 SQLite，默认有 `A1001` | `toolRenderers.lookup_order` 展示商品和状态 |
+| 订单查询 | `lookup_order` 按订单号查 SQLite，默认有 `A1001` 至 `A1005` | `toolRenderers.lookup_order` 展示商品和状态 |
 | 人工确认 | `confirm_action` 中断，检查点保存在 Redis | 包内置确认组件，用 `resume` 提交布尔值 |
 | 浏览器时区 | 模型选择 `get_browser_timezone` | `frontendTools` 的 `handler` 读取 IANA 时区并回传 |
 | 浏览器定位 | 模型选择 `get_browser_location` | 用户点击后才请求权限，卡片调用 `respondTool` |
-| 动态报告 | `build_report` 统计订单并发送 Activity 快照和增量 | `activityRenderers.report_progress` 在同一张卡片更新进度 |
 | 通知与刷新 | `notify_threads` 依次发送两个 CUSTOM 事件 | `onCustomEvent` 弹出通知并调用 `refreshThreads` |
 | 断线续读 | 服务端继续运行，保留事件和历史 | 刷新后按 `threadId` 加载已有结果或继续读流 |
 
 前端入口见 [配置](https://github.com/xu756/ui/blob/main/apps/playground/src/lib/ai-chat-config.ts)、[任务列表](https://github.com/xu756/ui/blob/main/apps/playground/src/components/task-list.tsx)、[内置交互表单](https://github.com/xu756/ui/blob/main/packages/ai/src/elements/interrupt.tsx)、[天气](https://github.com/xu756/ui/blob/main/apps/playground/src/components/generative-ui.tsx) 和 [订单、浏览器工具与进度](https://github.com/xu756/ui/blob/main/apps/playground/src/components/agent-examples.tsx)。服务端见 [公共工具](../interaction.go)、[任务工具](../cmd/server/tasks.go) 和 [demo.go](../cmd/server/demo.go)。
+
+## 接入 OpenUI
+
+前端显式从 `@xu756/ai/generative` 导入 `renderOpenUIActivity` 并配置 `activityRenderers: { openui: renderOpenUIActivity }`。详见 [前端插件接入](https://github.com/xu756/ui/blob/main/packages/ai/README.md) 和 [Eino 接入](../cmd/server/README.md#openui)。OpenUI 只接收指定类型的 Activity，当前 Agent 不解析普通聊天文本。不要在 `frontendTools` 中重复声明 `render_ui`。用户通过卡片发送查询，人工审批仍由后端中断和 `resume` 完成。
 
 ## 浏览器工具需要两端各写一遍吗？
 

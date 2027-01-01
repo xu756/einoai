@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cloudwego/eino-ext/components/model/agenticopenai"
@@ -82,7 +83,7 @@ func serverConfig(ctx context.Context, history *historyStore) (httpapi.Config, e
 	key, base := os.Getenv("OPENAI_API_KEY"), os.Getenv("OPENAI_BASE_URL")
 	confirmEnabled := envOr("ENABLE_CONFIRM_TOOL", "true") == "true"
 	cfg.Visibility = agui.Visibility{Tool: func(name string) bool {
-		return name == "get_weather" || name == "lookup_order" || name == "list_tasks" || name == "ask_user" || (confirmEnabled && name == "confirm_action")
+		return name == "get_server_metrics" || name == "get_weather" || name == "lookup_order" || name == "list_tasks" || name == "ask_user" || (confirmEnabled && name == "confirm_action")
 	}}
 	switch protocol := envOr("OPENAI_PROTOCOL", "chat"); protocol {
 	case "chat":
@@ -110,10 +111,26 @@ func demoAgent[M adk.MessageType](ctx context.Context, llm model.BaseModel[M], h
 	if err != nil {
 		return nil, err
 	}
+	instruction := demoInstruction
+	if envOr("ENABLE_OPENUI", "true") == "true" {
+		render, err := einoai.OpenUITool[M]()
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, render)
+		// Chat's default input formatter treats braces in the generated
+		// syntax guide as session placeholders. Responses uses literal text.
+		prompt := openUIPrompt
+		var zero M
+		if _, chat := any(zero).(*schema.Message); chat {
+			prompt = strings.NewReplacer("{", "{{", "}", "}}").Replace(prompt)
+		}
+		instruction += visualInstruction + prompt
+	}
 	return adk.NewTypedChatModelAgent(ctx, &adk.TypedChatModelAgentConfig[M]{
 		Name:        "assistant",
 		Model:       llm,
-		Instruction: demoInstruction,
+		Instruction: instruction,
 		ToolsConfig: adk.ToolsConfig{ToolsNodeConfig: compose.ToolsNodeConfig{Tools: list}},
 		Handlers:    []adk.TypedChatModelAgentMiddleware[M]{&agui.FrontendTools[M]{Names: browserTools}},
 	})

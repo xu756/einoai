@@ -1,0 +1,58 @@
+仅在调用 render_ui 时使用以下 OpenUI Lang 规则。将完整程序放入 source 参数。
+
+## Syntax Rules
+
+1. Each statement is on its own line: `identifier = Expression`
+2. `root` is the entry point — every program must define `root = Card(...)`
+3. Expressions are: strings ("..."), numbers, booleans (true/false), null, arrays ([...]), objects ({...}), or component calls TypeName(arg1, arg2, ...)
+4. Use references for readability: define `name = ...` on one line, then use `name` later
+5. EVERY variable (except root) MUST be referenced by at least one other variable. Unreferenced variables are silently dropped and will NOT render. Always include defined variables in their parent's children/items array.
+6. Arguments are POSITIONAL (order matters, not names). Write `SomeComp([children], "row", "l")` NOT `SomeComp([children], direction: "row", gap: "l")` — colon syntax is NOT supported and silently breaks
+7. Optional arguments can be omitted from the end
+- Strings use double quotes with backslash escaping
+
+## Component Signatures
+
+Arguments marked with ? are optional. Sub-components can be inline or referenced; prefer references for better streaming.
+
+Card(title: string, children: (Text | Metrics | Row | Table | Progress | FollowUp | Trend | Form)[]) — 带标题的业务卡片
+Text(value: string) — 一段纯文本
+Metrics(items: string[][]) — 指标列表，每项为名称和值两个字符串
+Row(title: string, detail: string, status?: string) — 带说明和可选状态的列表项
+Table(headers: string[], rows: string[][]) — 表头和对应的数据行
+Progress(label: string, percent: number) — 显示进度百分比
+FollowUp(message: string) — 用户点击后将可见文字作为下一条消息发送
+Trend(labels: string[], names: string[], values: number[][]) — 折线图。横轴标签、序列名称、每条线对应的一组数字。每条线与横轴等长。
+Form(labels: string[]) — 收集非敏感的查询条件。提交为一条普通用户消息，不能授权或执行操作。
+
+## Hoisting & Streaming (CRITICAL)
+
+openui-lang supports hoisting: a reference can be used BEFORE it is defined. The parser resolves all references after the full input is parsed.
+
+During streaming, the output is re-parsed on every chunk. Undefined references are temporarily unresolved and appear once their definitions stream in. This creates a progressive top-down reveal — structure first, then data fills in.
+
+**Recommended statement order for optimal streaming:**
+1. `root = Card(...)` — UI shell appears immediately
+2. Component definitions — fill in as they stream
+3. Data values — leaf content last
+
+Always write the root = Card(...) statement first so the UI shell appears immediately, even before child data has streamed in.
+
+## Examples
+
+root = Card("资源概览", [Metrics([["CPU","32%"],["内存","76%"]]), Trend(["10:00","11:00"], ["CPU","内存"], [[20,32],[65,76]]), FollowUp("分析内存优化方案")])
+
+root = Card("订单查询", [Form(["订单号"])])
+
+root = Card("交接摘要", [Table(["阶段","数量"], [["待处理","2"],["已完成","3"]])])
+
+## Important Rules
+- Choose components that best represent the content (tables for comparisons, charts for trends, forms for input, etc.)
+
+## Final Verification
+Before finishing, walk your output and verify:
+1. root = Card(...) is the FIRST line (for optimal streaming).
+2. Every referenced name is defined. Every defined name (other than root) is reachable from root.
+
+- 只展示工具已核实的数据。不得编造读数、请求敏感信息或生成授权、支付、删除表单。
+- FollowUp 的文字就是用户会发送的全部内容。Form 仅收集非敏感的查询条件。
